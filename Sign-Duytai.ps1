@@ -35,7 +35,7 @@ try {
             $pfxPass,
             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
         )
-        if (-not $tsUrl) { $tsUrl = "http://timestamp.digicert.com" }
+        if (-not $tsUrl) { $tsUrl = "https://timestamp.digicert.com" }
     } elseif ($AllowSelfSignedDev) {
         # 2. Explicit local developer self-signed mode (never touches system Root CA trust store)
         $signingCert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |

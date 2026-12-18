@@ -34,7 +34,7 @@ concurrency:
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+    if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || !inputs.windows_only)
     runs-on: macos-14
     timeout-minutes: 45
     # GitHub macOS runners sometimes never acquire (capacity). Do not fail the whole workflow —
@@ -79,7 +79,7 @@ jobs:
 
   build-android:
     name: Build, Sign & Test Android Release (.apk)
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
+    if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || !inputs.windows_only)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -105,7 +105,8 @@ jobs:
             fi
           else
             if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-              echo "::warning::Tagged release is using an EPHEMERAL Android keystore (APK will not upgrade over the next ephemeral build). Set DUYTAI_KEYSTORE_BASE64 / DUYTAI_KEYSTORE_PASSWORD / DUYTAI_KEY_ALIAS / DUYTAI_KEY_PASSWORD — see docs/android-release-keystore.md."
+              echo "::error::Tagged release requires DUYTAI_KEYSTORE_BASE64 secret (refusing to publish tagged APK with ephemeral keystore)!"
+              exit 1
             else
               echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore."
             fi
