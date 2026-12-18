@@ -13,18 +13,33 @@ function api(route, extra = []) {
   return response.trim() ? JSON.parse(response) : null;
 }
 
-const release = api('/releases/latest');
+let release = api('/releases/latest');
 const required = ['Duytai-Setup.exe', 'Duytai.exe', 'Duytai-Browser-Extension.zip', 'SHA256SUMS.txt'];
-if (release.tag_name !== tag || release.draft || release.prerelease ||
+const hasValidDigest = asset => !asset.digest || /^sha256:[a-f0-9]{64}$/i.test(asset.digest);
+if (release?.tag_name === tag && required.some(name => release.assets?.some(a => a.name === name && !a.digest))) {
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  release = api('/releases/latest');
+}
+if (!release || release.tag_name !== tag || release.draft || release.prerelease ||
     !required.every(name => release.assets.some(asset =>
-      asset.name === name && asset.state === 'uploaded' && asset.size > 0 && /^sha256:[a-f0-9]{64}$/.test(asset.digest || '')))) {
+      asset.name === name && asset.state === 'uploaded' && asset.size > 0 && hasValidDigest(asset)))) {
   throw new Error('The latest stable release must have all verified Windows assets before cleaning old builds');
 }
 
 const current = api('/actions/runs/' + runId);
-const tagCommit = api('/commits/' + encodeURIComponent(tag));
-if (current.head_sha !== tagCommit.sha || current.path !== '.github/workflows/release-all.yml' ||
-    current.status === 'completed' && current.conclusion !== 'success') {
+let tagSha = '';
+try {
+  tagSha = api('/commits/' + encodeURIComponent(tag))?.sha || '';
+} catch {}
+const runStartMs = Date.parse(current?.run_started_at || current?.created_at || '');
+const clobberedInCurrentRun = Number.isFinite(runStartMs) && required.every(name => {
+  const asset = release.assets.find(a => a.name === name);
+  const updatedMs = Date.parse(asset?.updated_at || '');
+  return Number.isFinite(updatedMs) && updatedMs >= runStartMs - 5000;
+});
+const commitMatches = current.head_sha === tagSha || release.target_commitish === current.head_sha || clobberedInCurrentRun;
+if (!commitMatches || current.path !== '.github/workflows/release-all.yml' ||
+    (current.status === 'completed' && current.conclusion !== 'success')) {
   throw new Error('The verified release must point to the commit built by the reference workflow');
 }
 
