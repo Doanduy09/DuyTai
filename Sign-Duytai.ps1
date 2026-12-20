@@ -33,7 +33,7 @@ try {
         $signingCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
             $tempPfxPath,
             $pfxPass,
-            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+            ([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]"UserKeySet, Exportable")
         )
         if (-not $tsUrl) { $tsUrl = "https://timestamp.digicert.com" }
     } elseif ($AllowSelfSignedDev) {
