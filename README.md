@@ -86,7 +86,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 | **`Duytai-Setup.exe`** (khuyên dùng) | Cài đầy đủ: `%LOCALAPPDATA%\Programs\Duytai`, Native Messaging, `duytai://`, PATH/`duytai-cli`, shortcut, tray, folder extension |
 | **`Duytai.exe`** (portable) | Chỉ chạy GUI nhanh — **không** đăng ký native host / PATH / extension. Muốn bắt link trình duyệt → dùng Setup |
 
-- Tải **`Duytai-Setup.exe`** từ [Releases](https://github.com/Doanduy09/DuyTai/releases) và chạy trực tiếp.
+- Tải **`Duytai-Setup.exe`** từ [trang phát hành mới nhất (`/releases/latest`)](https://github.com/Doanduy09/DuyTai/releases/latest) ([tải trực tiếp `Duytai-Setup.exe`](https://github.com/Doanduy09/DuyTai/releases/latest/download/Duytai-Setup.exe)) và chạy trực tiếp.
 - Sau Setup, mở `CAI-EXTENSION.txt` trong thư mục cài (hoặc làm theo bước dưới) để nạp extension.
 - **Cài extension (1 lần):** `chrome://extensions` → bật Developer mode → **Load unpacked** → chọn `%LOCALAPPDATA%\Programs\Duytai\extension` (Setup đã copy path vào Clipboard).
 - **Lệnh CLI nhanh** (mặc định Auto Max, có thể chọn 128 kết nối cố định).
@@ -99,7 +99,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 - *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài Node.js LTS nếu máy chưa có).*
 
 ### 2. MacBook (macOS Apple Silicon & Intel)
-- Tải **Duytai-macOS-Universal.dmg** từ [bản macOS v7.9.4](https://github.com/Doanduy09/DuyTai/releases/tag/v7.9.4), kéo `Duytai.app` vào `/Applications`.
+- Tải **Duytai-macOS-Universal.dmg** từ [bản phát hành mới nhất (`/releases/latest`)](https://github.com/Doanduy09/DuyTai/releases/latest) ([tải trực tiếp `.dmg`](https://github.com/Doanduy09/DuyTai/releases/latest/download/Duytai-macOS-Universal.dmg)), kéo `Duytai.app` vào `/Applications`.
 - Chạy script cấu hình trình duyệt & tự khởi động:
   ```bash
   bash /Applications/Duytai.app/Contents/Resources/Install-Duytai-macOS.sh
@@ -107,7 +107,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 - *(Yêu cầu máy Mac đã cài Node.js >=22.5.0 via Homebrew `brew install node` hoặc `nodejs.org`).*
 
 ### 3. Android (8.0 – 15)
-- Tải **Duytai-Android.apk** từ [bản Android v7.9.4](https://github.com/Doanduy09/DuyTai/releases/tag/v7.9.4) và cài đặt trực tiếp.
+- Tải **Duytai-Android.apk** từ [bản phát hành mới nhất (`/releases/latest`)](https://github.com/Doanduy09/DuyTai/releases/latest) ([tải trực tiếp `.apk`](https://github.com/Doanduy09/DuyTai/releases/latest/download/Duytai-Android.apk)) và cài đặt trực tiếp.
 - Hỗ trợ dán link, nhận link qua menu **Chia sẻ (Share Sheet)** hoặc liên kết `duytai://`, trình duyệt bắt link nội bộ (**Web Sniffer**), chọn nhiều tệp để xóa hàng loạt và thông báo tiến trình chạy nền ổn định.
 - Bản release gắn tag cần keystore cố định (xem `docs/android-release-keystore.md`) để cập nhật APK không bị “chữ ký khác”.
 

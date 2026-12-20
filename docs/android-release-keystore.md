@@ -28,10 +28,10 @@ base64 -w0 duytai-release.jks > duytai-release.jks.b64   # macOS: base64 -i duyt
 ## Upload secrets (repo owner)
 
 ```bash
-gh secret set DUYTAI_KEYSTORE_BASE64 -R Doanduy09/HyperIDM-Ultra < duytai-release.jks.b64
-gh secret set DUYTAI_KEYSTORE_PASSWORD -R Doanduy09/HyperIDM-Ultra -b "$PASS"
-gh secret set DUYTAI_KEY_ALIAS -R Doanduy09/HyperIDM-Ultra -b duytai
-gh secret set DUYTAI_KEY_PASSWORD -R Doanduy09/HyperIDM-Ultra -b "$PASS"
+gh secret set DUYTAI_KEYSTORE_BASE64 -R Doanduy09/DuyTai < duytai-release.jks.b64
+gh secret set DUYTAI_KEYSTORE_PASSWORD -R Doanduy09/DuyTai -b "$PASS"
+gh secret set DUYTAI_KEY_ALIAS -R Doanduy09/DuyTai -b duytai
+gh secret set DUYTAI_KEY_PASSWORD -R Doanduy09/DuyTai -b "$PASS"
 ```
 
 Keep `duytai-release.jks` offline in a password manager. **Never commit** the keystore or passwords to git.
