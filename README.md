@@ -99,7 +99,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 - *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài Node.js LTS nếu máy chưa có).*
 
 ### 2. MacBook (macOS Apple Silicon & Intel)
-- Tải **Duytai-macOS-Universal.dmg** từ [bản phát hành mới nhất (`/releases/latest`)](https://github.com/Doanduy09/DuyTai/releases/latest) ([tải trực tiếp `.dmg`](https://github.com/Doanduy09/DuyTai/releases/latest/download/Duytai-macOS-Universal.dmg)), kéo `Duytai.app` vào `/Applications`.
+- Tải **Duytai-macOS-Universal.dmg** từ [trang phát hành mới nhất (`/releases/latest`)](https://github.com/Doanduy09/DuyTai/releases/latest) (hoặc bản `.dmg` gần nhất trên [GitHub Releases](https://github.com/Doanduy09/DuyTai/releases)), kéo `Duytai.app` vào `/Applications`.
 - Chạy script cấu hình trình duyệt & tự khởi động:
   ```bash
   bash /Applications/Duytai.app/Contents/Resources/Install-Duytai-macOS.sh
