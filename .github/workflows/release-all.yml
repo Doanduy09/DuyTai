@@ -35,7 +35,7 @@ jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
     if: (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_dispatch' || !inputs.windows_only)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     # GitHub macOS runners sometimes never acquire (capacity). Do not fail the whole workflow —
     # Windows+Android (+ publish) still ship; DMG is best-effort.
