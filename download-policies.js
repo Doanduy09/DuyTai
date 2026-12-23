@@ -226,15 +226,15 @@ function attachNetworkRecovery(job, isCurrent, delays = RESUME_DELAYS, checkStor
             schedule(startup);
             return;
           }
-          if (job.downloadedBytes > 0 && job.filePath) {
-            const partial = await fs.stat(job.filePath).catch(() => null);
-            if (!stillCurrent()) return;
-            if (!partial?.isFile() || partial.size < job.downloadedBytes) {
-              stopped = true;
-              job.error = 'Không tìm thấy tệp tải dở trên ổ đĩa hiện tại.';
-              clear();
-              return;
-            }
+        }
+        if (job.downloadedBytes > 0 && job.filePath) {
+          const partial = await fs.stat(job.filePath).catch(() => null);
+          if (!stillCurrent()) return;
+          if (!partial?.isFile() || partial.size < job.downloadedBytes) {
+            stopped = true;
+            job.error = 'Không tìm thấy tệp tải dở trên ổ đĩa hiện tại.';
+            clear();
+            return;
           }
         }
         if (job.downloadedBytes > 0) {

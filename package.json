@@ -14,7 +14,7 @@
     "build:turbo": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');fs.mkdirSync('bin',{recursive:true});const out=path.resolve('bin',process.platform==='win32'?'duytai-turbo.exe':'duytai-turbo');cp.execFileSync('go',['build','-trimpath','-ldflags=-s -w','-o',out,'.'],{cwd:'native/duytai-turbo',stdio:'inherit',env:{...process.env,CGO_ENABLED:'0'}});\"",
     "test": "node --test tests/core.test.js tests/native-parity.test.js tests/download-policies.test.js tests/verified-repair.test.js",
     "version:sync": "node scripts/sync-version.js",
-    "check": "node --check server.js && node --check engine.js && node --check idm-features.js && node --check download-policies.js && node --check verified-repair.js && node --check hash-worker.js && node --check clipboard-batch.js && node --check duytai-native-host.js && node --check cli.js && node --check extension/background.js && node --check extension/content.js && node --check extension/popup.js && node scripts/sync-version.js --check"
+    "check": "node --check server.js && node --check engine.js && node --check idm-features.js && node --check download-policies.js && node --check verified-repair.js && node --check hash-worker.js && node --check clipboard-batch.js && node --check duytai-native-host.js && node --check cli.js && node --check scripts/prune-windows-artifacts.mjs && node --check extension/background.js && node --check extension/content.js && node --check extension/popup.js && node scripts/sync-version.js --check"
   },
   "license": "MIT"
 }

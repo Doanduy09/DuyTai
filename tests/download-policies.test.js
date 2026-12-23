@@ -42,6 +42,31 @@ function partialJob(overrides = {}) {
   });
 }
 
+test('Recovery requires the local partial file before probing or resuming', async t => {
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'duytai-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, 'partial.bin');
+  for (const size of [null, 29, 30]) {
+    if (size !== null) await fs.writeFile(filePath, Buffer.alloc(size));
+    const job = partialJob({ filePath, status: size === 29 ? 'paused' : 'error' });
+    const probe = t.mock.method(job, '_probeUrl');
+    const start = t.mock.method(job, 'start');
+    const recovery = attachNetworkRecovery(job, () => true, [1]);
+    const done = new Promise(resolve => {
+      job.once('started', resolve);
+      job.on('update', () => { if (job.recoveryAt === null) resolve(); });
+    });
+    if (job.status === 'paused') recovery.scheduleStartup();
+    else job.emit('update');
+    await Promise.race([done, delay(2000).then(() => { throw Error('Recovery timeout'); })]);
+    assert.equal(probe.mock.callCount(), Number(size === 30));
+    assert.equal(start.mock.callCount(), Number(size === 30));
+    if (size !== 30) assert.match(job.error, /tệp tải dở/);
+  }
+});
+
 test('Network recovery verifies the partial representation and resets only unfinished segments', async () => {
   const job = partialJob();
   attachNetworkRecovery(job, () => true, [5]);
