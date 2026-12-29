@@ -233,10 +233,13 @@ function decodeRfc2047(str) {
   });
 }
 
-async function parseGoogleDriveFolder(folderUrl) {
+async function parseGoogleDriveFolder(folderUrl, proxyUrl = '') {
+  const parsed = new URL(folderUrl);
+  if (!parsed.hostname.includes('drive.google.com') || !parsed.pathname.includes('/folders/')) return [];
+  if (proxyUrl) {
+    throw new Error('Không thể duyệt thư mục Google Drive trực tiếp khi đang bật Proxy (tránh lộ IP gốc)');
+  }
   try {
-    const parsed = new URL(folderUrl);
-    if (!parsed.hostname.includes('drive.google.com') || !parsed.pathname.includes('/folders/')) return [];
     return new Promise((resolve) => {
       const transport = parsed.protocol === 'https:' ? https : http;
       const req = transport.get(folderUrl, {
@@ -380,9 +383,12 @@ class CloudResolver {
     return null;
   }
 
-  static async resolveMediaFire(urlStr, redirectCount = 0) {
+  static async resolveMediaFire(urlStr, redirectCount = 0, proxyUrl = '') {
     if (!urlStr || typeof urlStr !== 'string' || redirectCount > 4) return null;
     if (redirectCount === 0 && !/mediafire\.com\/file\//i.test(urlStr)) return null;
+    if (proxyUrl) {
+      throw new Error('Không thể giải mã link MediaFire trực tiếp khi đang bật Proxy (tránh lộ IP gốc)');
+    }
     try {
       await assertSafeRemoteUrl(urlStr);
       return new Promise((resolve) => {
@@ -399,7 +405,7 @@ class CloudResolver {
             res.resume();
             try {
               const nextUrl = new URL(res.headers.location, urlStr).toString();
-              CloudResolver.resolveMediaFire(nextUrl, redirectCount + 1).then(resolve).catch(() => resolve(null));
+              CloudResolver.resolveMediaFire(nextUrl, redirectCount + 1, proxyUrl).then(resolve).catch(() => resolve(null));
             } catch { resolve(null); }
             return;
           }
@@ -440,12 +446,12 @@ class CloudResolver {
            null;
   }
 
-  static async resolve(urlStr) {
+  static async resolve(urlStr, { proxyUrl = '' } = {}) {
     if (!urlStr || typeof urlStr !== 'string' || !/^https?:\/\//i.test(urlStr)) return null;
     const syncRes = CloudResolver.resolveSync(urlStr);
     if (syncRes) return syncRes;
     if (/mediafire\.com\/file\//i.test(urlStr)) {
-      const mf = await CloudResolver.resolveMediaFire(urlStr);
+      const mf = await CloudResolver.resolveMediaFire(urlStr, 0, proxyUrl);
       if (mf) return mf;
     }
     return null;
@@ -600,6 +606,8 @@ class DownloadJob extends EventEmitter {
     this._rootIsPublic = false;
     this._runEpoch = 0;
     this._hlsAbortController = null;
+    this._hlsDonePromise = null;
+    this._hlsLiveWake = null;
     this.lastTryTime = options.lastTryTime || '';
     this.originProfiles = options.originProfiles;
     this.autoMax = options.connectionMode === 'auto' || options.maxConnections == null;
@@ -817,8 +825,12 @@ class DownloadJob extends EventEmitter {
     if (this._nativeTurboDonePromise) {
       await this._nativeTurboDonePromise.catch(() => {});
     }
+    if (this._hlsDonePromise) {
+      await this._hlsDonePromise.catch(() => {});
+    }
     if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(this.status)) return;
     const epoch = ++this._runEpoch;
+    this._nativeContiguousCommitted = 0;
     this.error = null;
     this._autoVerifiedConnections = 0;
     this.retryEvents = 0;
@@ -912,7 +924,7 @@ class DownloadJob extends EventEmitter {
       }
 
       // 3. Check if URL is a Cloud storage link (Google Drive, Dropbox, OneDrive, MediaFire, GitHub, GitLab, Hugging Face, Archive.org)
-      const cloud = await CloudResolver.resolve(this.finalUrl || this.url);
+      const cloud = await CloudResolver.resolve(this.finalUrl || this.url, { proxyUrl: this.proxyUrl || '' });
       if (epoch !== this._runEpoch) return;
       if (cloud && cloud.url) {
         this.resolverType = cloud.type;
@@ -935,10 +947,13 @@ class DownloadJob extends EventEmitter {
           throw new Error('Không thể chuyển sang JS fallback khi đang bật Proxy (tránh lộ IP gốc)');
         }
         this.engineUsed = 'js';
+        this._nativeContiguousCommitted = 0;
       }
 
       const hasExistingJournal = Boolean(
-        this.stateFilePath && (fs.existsSync(this.stateFilePath) || fs.existsSync(`${this.stateFilePath}.tmp`))
+        this.stateFilePath && (
+          fs.existsSync(this.stateFilePath) || fs.existsSync(`${this.stateFilePath}.bak`) || fs.existsSync(`${this.stateFilePath}.tmp`)
+        )
       );
       let needFreshProbe = !this.filePath || this.segments.length === 0;
       if (!needFreshProbe && !this._journalLoaded && hasExistingJournal) {
@@ -952,16 +967,18 @@ class DownloadJob extends EventEmitter {
 
       if (needFreshProbe) {
         const preProbeUrl = this.finalUrl;
-        // Resolve CDN edge pool asynchronously so TCP latency probing never stalls Wave-0 startup
-        this._resolveCdnPool(preProbeUrl).catch(() => {});
+        // Resolve CDN edge pool asynchronously when direct (skip DNS lookup when proxy is configured - #3)
+        if (!this.proxyUrl) this._resolveCdnPool(preProbeUrl).catch(() => {});
         const meta = await this._probeUrl(preProbeUrl, 0, null, 0, epoch);
         if (epoch !== this._runEpoch) return;
         this.finalUrl = meta.finalUrl;
-        try {
-          if (new URL(this.finalUrl).hostname !== new URL(preProbeUrl).hostname) {
-            this._resolveCdnPool(this.finalUrl).catch(() => {});
-          }
-        } catch {}
+        if (!this.proxyUrl) {
+          try {
+            if (new URL(this.finalUrl).hostname !== new URL(preProbeUrl).hostname) {
+              this._resolveCdnPool(this.finalUrl).catch(() => {});
+            }
+          } catch {}
+        }
         this.probeTotalBytes = meta.totalBytes || 0;
         this.totalBytes = this.maxBytesLimit > 0 ? Math.min(meta.totalBytes, this.maxBytesLimit) : meta.totalBytes;
         this.acceptRanges = meta.acceptRanges;
@@ -1542,6 +1559,9 @@ class DownloadJob extends EventEmitter {
   }
 
   async _resolveIpswMeUrl(u) {
+    if (this.proxyUrl) {
+      throw new Error('Chế độ Proxy chưa hỗ trợ phân giải API ipsw.me trực tiếp (tránh lộ IP gốc)');
+    }
     const m = /^https?:\/\/(www\.)?ipsw\.me\/download\/([^/]+)\/([^/?#]+)/i.exec(u);
     if (!m) throw new Error('Invalid ipsw.me URL format');
     const identifier = m[2];
@@ -1648,9 +1668,24 @@ class DownloadJob extends EventEmitter {
           return this._fetchResource(nextUrl, timeoutMs, redirectCount + 1, nextHeaders, signal, byteRange)
             .then(v => done(resolve, v), e => done(reject, e));
         }
-        if (byteRange && code !== 206) {
-          res.resume();
-          return done(reject, new Error(`Expected HTTP 206 for EXT-X-BYTERANGE, got HTTP ${code}`));
+        if (byteRange) {
+          if (code !== 206) {
+            res.resume();
+            return done(reject, new Error(`Expected HTTP 206 for EXT-X-BYTERANGE, got HTTP ${code}`));
+          }
+          const enc = String(res.headers['content-encoding'] || '').trim().toLowerCase();
+          if (enc && enc !== 'identity') {
+            res.resume();
+            return done(reject, new Error(`Unexpected Content-Encoding "${enc}" for EXT-X-BYTERANGE`));
+          }
+          const expectedStart = Math.max(0, byteRange.offset || 0);
+          const expectedEnd = expectedStart + byteRange.length - 1;
+          const cr = String(res.headers['content-range'] || '').trim();
+          const crRe = new RegExp(`^bytes\\s+${expectedStart}-${expectedEnd}\\/(?:\\d+|\\*)$`, 'i');
+          if (!crRe.test(cr)) {
+            res.resume();
+            return done(reject, new Error(`EXT-X-BYTERANGE Content-Range mismatch: got "${cr}", expected bytes ${expectedStart}-${expectedEnd}/*`));
+          }
         }
         if (code < 200 || code >= 300) {
           res.resume();
@@ -1729,7 +1764,25 @@ class DownloadJob extends EventEmitter {
     }
   }
 
+  stopLiveStream() {
+    this._hlsLiveStop = true;
+    if (typeof this._hlsLiveWake === 'function') {
+      try { this._hlsLiveWake(); } catch {}
+      this._hlsLiveWake = null;
+    }
+  }
+
   async _executeHlsMultiSegmentPipeline(epoch = this._runEpoch) {
+    const p = this._runHlsMultiSegmentPipelineImpl(epoch);
+    this._hlsDonePromise = p;
+    try {
+      return await p;
+    } finally {
+      if (this._hlsDonePromise === p) this._hlsDonePromise = null;
+    }
+  }
+
+  async _runHlsMultiSegmentPipelineImpl(epoch = this._runEpoch) {
     this.status = 'probing';
     this.serverHeader = 'Duytai Native HLS 64-Thread Engine';
     this.emit('update', this.toJSON());
@@ -1822,10 +1875,22 @@ class DownloadJob extends EventEmitter {
 
       const parseByteRangeAttr = (spec, segUrl) => {
         const m = /^(\d+)(?:@(\d+))?$/.exec(String(spec || '').trim());
-        if (!m) return null;
+        if (!m) throw new Error(`Cú pháp #EXT-X-BYTERANGE không hợp lệ: "${spec}"`);
         const length = parseInt(m[1], 10);
-        const offset = m[2] !== undefined ? parseInt(m[2], 10) : (lastRangeEndByUrl.get(segUrl) || 0);
-        if (!Number.isFinite(length) || length <= 0 || !Number.isFinite(offset) || offset < 0) return null;
+        if (!Number.isSafeInteger(length) || length <= 0) {
+          throw new Error(`Độ dài #EXT-X-BYTERANGE không hợp lệ: "${spec}"`);
+        }
+        let offset;
+        if (m[2] !== undefined) {
+          offset = parseInt(m[2], 10);
+        } else if (lastRangeEndByUrl.has(segUrl)) {
+          offset = lastRangeEndByUrl.get(segUrl);
+        } else {
+          throw new Error(`#EXT-X-BYTERANGE thiếu @offset cho phân đoạn đầu của "${segUrl}"`);
+        }
+        if (!Number.isSafeInteger(offset) || offset < 0) {
+          throw new Error(`Offset #EXT-X-BYTERANGE không hợp lệ: "${spec}"`);
+        }
         lastRangeEndByUrl.set(segUrl, offset + length);
         return { offset, length };
       };
@@ -1950,26 +2015,78 @@ class DownloadJob extends EventEmitter {
       return Buffer.concat([decipher.update(buf), decipher.final()]);
     };
 
+    const computeHlsPrefixHash = (items, count) => {
+      const h = crypto.createHash('sha256');
+      const n = Math.min(items.length, Math.max(0, count || 0));
+      for (let i = 0; i < n; i++) {
+        const it = items[i];
+        const br = it.byteRange ? `${it.byteRange.offset}:${it.byteRange.length}` : 'full';
+        const kh = it.key && it.key.keyBuf ? crypto.createHash('sha1').update(it.key.keyBuf).digest('hex').slice(0, 12) : 'none';
+        const ivh = it.key && it.key.ivBuf ? it.key.ivBuf.toString('hex') : '';
+        h.update(`${it.url}|${it.isInitMap ? 1 : 0}|${br}|${it.seq}|${kh}:${ivh}\n`);
+      }
+      return h.digest('hex');
+    };
+
     const saveHlsJournal = async (jPath, payload) => {
       const tmp = `${jPath}.tmp`;
+      const bak = `${jPath}.bak`;
       await fsp.writeFile(tmp, JSON.stringify(payload), 'utf8');
+      if (fs.existsSync(jPath)) {
+        try {
+          const prevRaw = await fsp.readFile(jPath, 'utf8');
+          const prevObj = JSON.parse(prevRaw);
+          if (prevObj && Number.isFinite(prevObj.bytesWritten) && Number.isFinite(prevObj.nextFlushIdx)) {
+            const bakTmp = `${bak}.tmp`;
+            await fsp.writeFile(bakTmp, prevRaw, 'utf8');
+            await this._atomicRenameWithRetry(bakTmp, bak);
+          }
+        } catch {}
+      }
       await this._atomicRenameWithRetry(tmp, jPath);
     };
 
-    const downloadTrack = async (trackItems, partPath, jPath, trackPlaylistUrl, trackConcurrency, isPrimary, initialIsLive, initialTargetDur) => {
+    // Shared dynamic budget gate across video+audio tracks (#15)
+    let sharedActiveFetches = 0;
+    const acquireSharedSlot = async () => {
+      while (!signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
+        const budget = Math.max(1, Math.min(64, this.connectionBudget || this.maxConnections || 32));
+        if (sharedActiveFetches < budget) {
+          sharedActiveFetches++;
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 20));
+      }
+      return false;
+    };
+    const releaseSharedSlot = () => {
+      sharedActiveFetches = Math.max(0, sharedActiveFetches - 1);
+    };
+
+    const downloadTrack = async (trackItems, partPath, jPath, trackPlaylistUrl, isPrimary, initialIsLive, initialTargetDur) => {
       let nextWriteIndex = 0;
       let bytesWritten = 0;
-      if (!initialIsLive && fs.existsSync(partPath) && fs.existsSync(jPath)) {
-        try {
-          const j = JSON.parse(await fsp.readFile(jPath, 'utf8'));
-          const st = await fsp.stat(partPath).catch(() => null);
-          if (j && j.videoPlaylistUrl === trackPlaylistUrl && st && j.bytesWritten >= 0 && j.bytesWritten <= st.size &&
-              j.nextFlushIdx >= 0 && j.nextFlushIdx <= trackItems.length) {
-            nextWriteIndex = j.nextFlushIdx;
-            bytesWritten = j.bytesWritten;
-            await fsp.truncate(partPath, bytesWritten);
-          }
-        } catch {}
+      if (!initialIsLive && fs.existsSync(partPath)) {
+        const jCandidates = [jPath, `${jPath}.bak`].filter(p => fs.existsSync(p));
+        for (const jc of jCandidates) {
+          try {
+            const j = JSON.parse(await fsp.readFile(jc, 'utf8'));
+            const st = await fsp.stat(partPath).catch(() => null);
+            const expectedPrefix = j && Number.isInteger(j.nextFlushIdx)
+              ? computeHlsPrefixHash(trackItems, j.nextFlushIdx)
+              : '';
+            if (j && j.videoPlaylistUrl === trackPlaylistUrl &&
+                j.totalSegments === trackItems.length &&
+                j.prefixHash && j.prefixHash === expectedPrefix &&
+                st && j.bytesWritten >= 0 && j.bytesWritten <= st.size &&
+                j.nextFlushIdx >= 0 && j.nextFlushIdx <= trackItems.length) {
+              nextWriteIndex = j.nextFlushIdx;
+              bytesWritten = j.bytesWritten;
+              await fsp.truncate(partPath, bytesWritten);
+              break;
+            }
+          } catch {}
+        }
       }
 
       const rawSegments = trackItems.map((it, idx) => ({
@@ -1998,6 +2115,11 @@ class DownloadJob extends EventEmitter {
       let lastSyncAt = Date.now();
       let liveEnded = !initialIsLive;
       const seenLiveSeqs = new Set(trackItems.map(it => it.seq).filter(s => s >= 0));
+      const recentLiveUrls = new Set(trackItems.filter(it => !it.isInitMap).map(it => it.url).slice(-4096));
+      let highWaterLiveSeq = trackItems.reduce((mx, it) => (!it.isInitMap && it.seq > mx ? it.seq : mx), -1);
+      let consecutiveBackwardPolls = 0;
+      let lastBackwardMaxSeq = -1;
+      const seenLiveInitKeys = new Set(trackItems.filter(it => it.isInitMap).map(it => `${it.url}#${it.byteRange ? `${it.byteRange.offset}:${it.byteRange.length}` : 'full'}`));
       let flushChain = Promise.resolve();
 
       const flushOrderedChunks = (forceSync = false) => {
@@ -2026,16 +2148,22 @@ class DownloadJob extends EventEmitter {
           }
           const now = Date.now();
           if ((flushedAny && now - lastSyncAt >= 15000) || forceSync) {
-            await outHandle.datasync().catch(() => {});
-            lastSyncAt = now;
-            if (!initialIsLive) {
-              await saveHlsJournal(jPath, {
-                manifestUrl: this.url,
-                videoPlaylistUrl: trackPlaylistUrl,
-                nextFlushIdx: nextWriteIndex,
-                bytesWritten,
-                totalSegments: trackItems.length
-              }).catch(() => {});
+            try {
+              await outHandle.datasync();
+              lastSyncAt = now;
+              if (!initialIsLive) {
+                await saveHlsJournal(jPath, {
+                  manifestUrl: this.url,
+                  videoPlaylistUrl: trackPlaylistUrl,
+                  nextFlushIdx: nextWriteIndex,
+                  bytesWritten,
+                  totalSegments: trackItems.length,
+                  prefixHash: computeHlsPrefixHash(trackItems, nextWriteIndex)
+                });
+              }
+            } catch (cpErr) {
+              fatalErr = cpErr;
+              try { ac.abort(); } catch {}
             }
           }
         });
@@ -2046,7 +2174,6 @@ class DownloadJob extends EventEmitter {
         const item = trackItems[idx];
         const segState = rawSegments[idx];
         if (segState) segState.status = 'downloading';
-        // 64 MiB byte-budget backpressure (never stall nextWriteIndex itself!)
         while (idx !== nextWriteIndex && reorderBytes >= MAX_HLS_REORDER_BYTES &&
                !fatalErr && !signal.aborted && this.status === 'downloading') {
           await new Promise(r => setTimeout(r, 35));
@@ -2054,6 +2181,8 @@ class DownloadJob extends EventEmitter {
         let success = false;
         for (let attempt = 0; attempt < 6; attempt++) {
           if (fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
+          const gotSlot = await acquireSharedSlot();
+          if (!gotSlot) break;
           try {
             const rawBuf = await this._fetchBuffer(item.url, 15000, 0, null, signal, item.byteRange || null);
             const plainBuf = decryptIfNeeded(rawBuf, item);
@@ -2073,6 +2202,8 @@ class DownloadJob extends EventEmitter {
             if (signal.aborted || epoch !== this._runEpoch) break;
             if (attempt === 5) fatalErr = e;
             else await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+          } finally {
+            releaseSharedSlot();
           }
         }
         if (!success && !fatalErr && !signal.aborted && epoch === this._runEpoch) {
@@ -2082,32 +2213,72 @@ class DownloadJob extends EventEmitter {
 
       try {
         if (initialIsLive) {
-          // Live HLS sliding-window recording (P0-06)
           this._hlsLiveStop = false;
           while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
             while (cursor < trackItems.length && !fatalErr && !signal.aborted && this.status === 'downloading') {
               await fetchAndStore(cursor++);
             }
             if (liveEnded || this._hlsLiveStop || fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
-            await new Promise(r => setTimeout(r, Math.max(1000, Math.round(initialTargetDur * 500))));
+            await new Promise((resolve) => {
+              const t = setTimeout(() => { this._hlsLiveWake = null; resolve(); }, Math.max(1000, Math.round(initialTargetDur * 500)));
+              this._hlsLiveWake = () => { clearTimeout(t); this._hlsLiveWake = null; resolve(); };
+            });
             if (this._hlsLiveStop || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
             const pollRes = await this._fetchResource(trackPlaylistUrl, 15000, 0, null, signal);
             const polled = await parseMediaPlaylist(pollRes.buffer.toString('utf8'), pollRes.finalUrl || trackPlaylistUrl);
             if (!polled) break;
+            const polledMediaSeqs = polled.items.filter(c => !c.isInitMap && c.seq >= 0).map(c => c.seq);
+            const polledMaxSeq = polledMediaSeqs.length > 0 ? Math.max(...polledMediaSeqs) : -1;
+            // Guard against stale CDN backward polls: require disjoint URLs + forward sequence progression across consecutive polls before resetting watermark
+            if (highWaterLiveSeq >= 0 && polledMaxSeq >= 0 && polledMaxSeq < highWaterLiveSeq) {
+              const hasDisjointUrls = polled.items.some(c => !c.isInitMap) && polled.items.every(c => c.isInitMap || !recentLiveUrls.has(c.url));
+              if (!hasDisjointUrls) {
+                consecutiveBackwardPolls = 0;
+                lastBackwardMaxSeq = -1;
+              } else if (consecutiveBackwardPolls === 0 || polledMaxSeq <= lastBackwardMaxSeq) {
+                consecutiveBackwardPolls = 1;
+                lastBackwardMaxSeq = polledMaxSeq;
+                continue;
+              } else {
+                highWaterLiveSeq = -1;
+                seenLiveSeqs.clear();
+                consecutiveBackwardPolls = 0;
+                lastBackwardMaxSeq = -1;
+              }
+            } else if (polledMaxSeq >= highWaterLiveSeq) {
+              consecutiveBackwardPolls = 0;
+              lastBackwardMaxSeq = -1;
+            }
             if (!polled.isLive) liveEnded = true;
+            let nextHighWaterLiveSeq = highWaterLiveSeq;
             for (const cand of polled.items) {
-              if (cand.isInitMap) continue;
-              if (!seenLiveSeqs.has(cand.seq)) {
-                seenLiveSeqs.add(cand.seq);
+              if (cand.isInitMap) {
+                const initKey = `${cand.url}#${cand.byteRange ? `${cand.byteRange.offset}:${cand.byteRange.length}` : 'full'}`;
+                if (seenLiveInitKeys.has(initKey)) continue;
+                seenLiveInitKeys.add(initKey);
                 const newIdx = trackItems.length;
                 trackItems.push({ ...cand, index: newIdx });
                 rawSegments.push({ id: newIdx, start: newIdx * 100, current: newIdx * 100, end: newIdx * 100 + 99, status: 'pending', speedBps: 0, ip: '', retries: 0, bytesInWindow: 0 });
+                continue;
+              }
+              if (cand.seq >= 0 && cand.seq <= highWaterLiveSeq) continue;
+              if (!seenLiveSeqs.has(cand.seq)) {
+                seenLiveSeqs.add(cand.seq);
+                if (seenLiveSeqs.size > 4096) seenLiveSeqs.delete(seenLiveSeqs.values().next().value);
+                recentLiveUrls.add(cand.url);
+                if (recentLiveUrls.size > 4096) recentLiveUrls.delete(recentLiveUrls.values().next().value);
+                if (cand.seq > nextHighWaterLiveSeq) nextHighWaterLiveSeq = cand.seq;
+                const newIdx = trackItems.length;
+                trackItems.push({ ...cand, index: newIdx });
+                rawSegments.push({ id: newIdx, start: newIdx * 100, current: newIdx * 100, end: newIdx * 100 + 99, status: 'pending', speedBps: 0, ip: '', retries: 0, bytesInWindow: 0 });
+                if (rawSegments.length > 256) rawSegments.splice(0, rawSegments.length - 256);
               }
             }
+            highWaterLiveSeq = nextHighWaterLiveSeq;
           }
         } else {
-          const concurrency = Math.max(1, Math.min(trackConcurrency, trackItems.length - nextWriteIndex || 1));
-          const workers = Array.from({ length: concurrency }, async () => {
+          const poolCount = Math.max(1, Math.min(64, this.connectionBudget || this.maxConnections || 32, trackItems.length - nextWriteIndex || 1));
+          const workers = Array.from({ length: poolCount }, async () => {
             while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
               const idx = cursor++;
               if (idx >= trackItems.length) break;
@@ -2142,25 +2313,28 @@ class DownloadJob extends EventEmitter {
     }, 500);
 
     try {
-      const parentBudget = Math.max(2, Math.min(64, this.connectionBudget || this.maxConnections || 32));
-      if (audioPlaylistUrl && !parsedVideo.isLive) {
+      if (audioPlaylistUrl && parsedVideo.isLive) {
+        throw new Error('Live HLS có kênh âm thanh tách rời hiện chưa được hỗ trợ trực tiếp; vui lòng dùng chế độ yt-dlp');
+      }
+      if (audioPlaylistUrl) {
         const audioRes = await this._fetchResource(audioPlaylistUrl, 15000, 0, null, signal);
         const parsedAudio = await parseMediaPlaylist(audioRes.buffer.toString('utf8'), audioRes.finalUrl || audioPlaylistUrl);
         if (parsedAudio && parsedAudio.items.length > 0) {
-          const vConns = Math.max(1, Math.round(parentBudget * 0.75));
-          const aConns = Math.max(1, parentBudget - vConns);
-          const [vResult] = await Promise.all([
-            downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, vConns, true, false, parsedVideo.targetDurationSec),
-            downloadTrack(parsedAudio.items, rawAudioPath, audioJournalPath, audioRes.finalUrl || audioPlaylistUrl, aConns, false, false, parsedAudio.targetDurationSec)
-          ]);
-          this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
+          const vTask = downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, true, false, parsedVideo.targetDurationSec)
+            .catch(err => { try { ac.abort(); } catch {} throw err; });
+          const aTask = downloadTrack(parsedAudio.items, rawAudioPath, audioJournalPath, audioRes.finalUrl || audioPlaylistUrl, false, false, parsedAudio.targetDurationSec)
+            .catch(err => { try { ac.abort(); } catch {} throw err; });
+          const [vSettled, aSettled] = await Promise.allSettled([vTask, aTask]);
+          if (vSettled.status === 'rejected') throw vSettled.reason;
+          if (aSettled.status === 'rejected') throw aSettled.reason;
+          this.segments = summarizeSegments(vSettled.value.rawSegments, 64, 0);
         } else {
           audioPlaylistUrl = '';
-          const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, parentBudget, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
+          const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
           this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
         }
       } else {
-        const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, parentBudget, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
+        const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
         this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
       }
     } finally {
@@ -2228,7 +2402,8 @@ class DownloadJob extends EventEmitter {
     } else if (!hasDetachedAudio && this._isValidMpegTsSync(rawTsPath)) {
       // Only fallback to raw .ts when FFmpeg unavailable AND content is verified MPEG-TS (0x47 sync byte)
       if (isMp4Target) {
-        this.filePath = this.filePath.replace(/\.mp4$/i, '.ts');
+        this._releaseReservedPath();
+        this.filePath = await this._resolveUniqueFilePath(this.filePath.replace(/\.mp4$/i, '.ts'));
         this.fileName = path.basename(this.filePath);
       }
       await this._atomicRenameWithRetry(rawTsPath, this.filePath);
@@ -2610,9 +2785,13 @@ class DownloadJob extends EventEmitter {
       this._ytRunToken++;
     }
     this.status = 'paused';
+    this.stopLiveStream();
     if (this._hlsAbortController) {
       try { this._hlsAbortController.abort(); } catch {}
       this._hlsAbortController = null;
+    }
+    if (this._hlsDonePromise) {
+      await this._hlsDonePromise.catch(() => {});
     }
     if (this.startTime) {
       this.elapsedMs += Date.now() - this.startTime;
@@ -2681,9 +2860,13 @@ class DownloadJob extends EventEmitter {
     }
     this._runEpoch++;
     this.status = 'paused';
+    this.stopLiveStream();
     if (this._hlsAbortController) {
       try { this._hlsAbortController.abort(); } catch {}
       this._hlsAbortController = null;
+    }
+    if (this._hlsDonePromise) {
+      await this._hlsDonePromise.catch(() => {});
     }
     if (this._rateLimitTimer) {
       clearTimeout(this._rateLimitTimer);
@@ -2746,11 +2929,16 @@ class DownloadJob extends EventEmitter {
   async cancel(deleteFile = true, options = {}) {
     const prevStatus = this.status;
     this._runEpoch++;
+    const wasActive = ['downloading', 'probing', 'resolving', 'muxing'].includes(prevStatus);
+    this._runEpoch++;
+    this.stopLiveStream();
     if (this._hlsAbortController) {
       try { this._hlsAbortController.abort(); } catch {}
       this._hlsAbortController = null;
     }
-    const wasActive = ['downloading', 'probing', 'resolving', 'muxing'].includes(prevStatus);
+    if (this._hlsDonePromise) {
+      await this._hlsDonePromise.catch(() => {});
+    }
     const hasCustomTrash = Boolean(deleteFile && options && typeof options.moveToTrashFn === 'function');
     if (wasActive) {
       this.status = 'paused';
@@ -4639,13 +4827,21 @@ class DownloadJob extends EventEmitter {
             return;
           }
         }
-        // P0-09: Crash-safe 2-generation atomic journal write (.tmp -> backup .bak -> rename over live); NEVER overwrite directly!
+        // #17: Only rotate primary -> .bak atomically when existing primary parses as a valid journal with segments!
         const tmpPath = `${this.stateFilePath}.tmp`;
         const bakPath = `${this.stateFilePath}.bak`;
         try {
           await fsp.writeFile(tmpPath, jsonStr, 'utf8');
           if (fs.existsSync(this.stateFilePath)) {
-            await fsp.copyFile(this.stateFilePath, bakPath).catch(() => {});
+            try {
+              const prevRaw = await fsp.readFile(this.stateFilePath, 'utf8');
+              const prevParsed = JSON.parse(prevRaw);
+              if (prevParsed && Array.isArray(prevParsed.segments) && prevParsed.segments.length > 0) {
+                const bakTmp = `${bakPath}.tmp`;
+                await fsp.writeFile(bakTmp, prevRaw, 'utf8');
+                await this._atomicRenameWithRetry(bakTmp, bakPath, 4);
+              }
+            } catch {}
           }
           await this._atomicRenameWithRetry(tmpPath, this.stateFilePath, 6);
         } catch {
@@ -4769,7 +4965,7 @@ class DownloadJob extends EventEmitter {
     };
 
     const journalPath = `${initialPath}.hyper.json`;
-    const journalCandidates = [journalPath, `${journalPath}.tmp`];
+    const journalCandidates = [journalPath, `${journalPath}.bak`, `${journalPath}.tmp`];
     let matchedJournal = false;
     for (const jp of journalCandidates) {
       if (!fs.existsSync(jp)) continue;

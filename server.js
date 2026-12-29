@@ -139,18 +139,26 @@ function distributeConnectionBudgets() {
     if (manualJobs.length > 0) {
       if (manual > maxManualTotal && maxManualTotal > 0) {
         const scale = maxManualTotal / manual;
-        let used = 0;
-        manualJobs.forEach((job, idx) => {
-          const remainingJobs = manualJobs.length - idx - 1;
-          const cap = idx === manualJobs.length - 1
-            ? Math.max(1, maxManualTotal - used)
-            : Math.max(1, Math.min(job.maxConnections, Math.floor(job.maxConnections * scale), maxManualTotal - used - remainingJobs));
-          job.setConnectionBudget(cap);
-          used += cap;
-        });
+        const mCaps = manualJobs.map(job =>
+          Math.max(1, Math.min(job.maxConnections, Math.floor(job.maxConnections * scale)))
+        );
+        let used = mCaps.reduce((s, c) => s + c, 0);
+        // Redistribute residual slots only to manual jobs below their own maxConnections
+        let idx = 0;
+        let safety = 0;
+        while (used < maxManualTotal && safety < MAX_PER_ORIGIN * 2) {
+          const i = idx % manualJobs.length;
+          if (mCaps[i] < manualJobs[i].maxConnections) {
+            mCaps[i]++;
+            used++;
+          }
+          idx++;
+          safety++;
+          if (idx % manualJobs.length === 0 && mCaps.every((c, k) => c >= manualJobs[k].maxConnections)) break;
+        }
+        manualJobs.forEach((job, i) => job.setConnectionBudget(mCaps[i]));
         effectiveManual = used;
       } else if (manual > maxManualTotal && maxManualTotal === 0) {
-        // Reserve minimum 1 slot per manual job without exceeding MAX_PER_ORIGIN overall when possible
         manualJobs.forEach((job) => { job.setConnectionBudget(1); effectiveManual += 1; });
       } else {
         manualJobs.forEach((job) => { job.setConnectionBudget(job.maxConnections); });
@@ -159,12 +167,15 @@ function distributeConnectionBudgets() {
     }
     if (!automatic.length) continue;
     const autoSlots = Math.max(0, MAX_PER_ORIGIN - effectiveManual);
+    if (autoSlots === 0 && automatic.length > 0) {
+      automatic.forEach((job) => job.setConnectionBudget(1));
+      continue;
+    }
     const caps = allocateConnections(automatic, autoSlots);
     let allocated = 0;
     automatic.forEach((job, index) => {
-      const cap = allocated < MAX_PER_ORIGIN - effectiveManual
-        ? Math.max(1, Math.min(caps[index], MAX_PER_ORIGIN - effectiveManual - allocated))
-        : 1;
+      const rem = Math.max(0, autoSlots - allocated);
+      const cap = rem > 0 ? Math.max(1, Math.min(caps[index], job.maxConnections, rem)) : 1;
       allocated += cap;
       job.setConnectionBudget(cap);
     });
@@ -184,13 +195,48 @@ function loadInterceptQueue() {
     const raw = JSON.parse(fs.readFileSync(INTERCEPT_QUEUE_FILE, 'utf8'));
     if (!Array.isArray(raw)) return;
     const now = Date.now();
+    const acceptedIds = new Set();
+    for (const j of jobs.values()) {
+      if (j && j.acceptedInterceptId) acceptedIds.add(String(j.acceptedInterceptId));
+    }
     interceptQueue.length = 0;
     for (const item of raw) {
       if (!item || !item.id || !item.url) continue;
+      if (acceptedIds.has(String(item.id))) continue;
       if (now - (Number(item.timestamp) || 0) > INTERCEPT_MAX_AGE_MS) continue;
       interceptQueue.push({ ...item, state: 'pending', leaseUntil: 0 });
     }
+    if (interceptQueue.length !== raw.length) {
+      try { saveInterceptQueue(); } catch {}
+    }
   } catch {}
+}
+
+function enqueueInterceptItem(item) {
+  const now = Date.now();
+  const prev = interceptQueue.map(x => ({ ...x }));
+  // Prune expired (>24h) entries first
+  for (let i = interceptQueue.length - 1; i >= 0; i--) {
+    if (now - (Number(interceptQueue[i].timestamp) || 0) > INTERCEPT_MAX_AGE_MS) {
+      interceptQueue.splice(i, 1);
+    }
+  }
+  if (interceptQueue.length >= 100) {
+    // Reject overflow instead of evicting unexpired pending or leased downloads whose browser transfer was already canceled
+    interceptQueue.length = 0;
+    interceptQueue.push(...prev);
+    const err = new Error('Hàng đợi bắt link đang đầy (100 mục đang chờ xác nhận)');
+    err.statusCode = 429;
+    throw err;
+  }
+  interceptQueue.push(item);
+  try {
+    saveInterceptQueue();
+  } catch (persistErr) {
+    interceptQueue.length = 0;
+    interceptQueue.push(...prev);
+    throw persistErr;
+  }
 }
 
 function saveInterceptQueue() {
@@ -261,11 +307,13 @@ function normalizeProxyUrl(rawUrl) {
 }
 
 function getEffectiveProxyUrl() {
-  if (schedulerConfig.proxyMode === 'manual' && schedulerConfig.proxyUrl) {
-    return schedulerConfig.proxyUrl;
+  if (schedulerConfig.proxyMode === 'manual') {
+    return schedulerConfig.proxyUrl || 'invalid://missing-manual-proxy';
   }
   if (schedulerConfig.proxyMode === 'system') {
-    return process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || '';
+    const raw = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || '';
+    if (!raw) return '';
+    try { return normalizeProxyUrl(raw); } catch { return 'invalid://malformed-system-proxy'; }
   }
   return '';
 }
@@ -329,7 +377,7 @@ async function resolveFreshUrlForJob(targetJob) {
       const freshIpsw = await targetJob._resolveIpswMeUrl(targetJob.url).catch(() => null);
       if (freshIpsw && freshIpsw.url) return freshIpsw.url;
     }
-    const freshCloud = await CloudResolver.resolve(targetJob.url);
+    const freshCloud = await CloudResolver.resolve(targetJob.url, { proxyUrl: targetJob.proxyUrl || getEffectiveProxyUrl() });
     if (freshCloud && freshCloud.url) {
       return freshCloud.url;
     }
@@ -389,6 +437,7 @@ function createAndRegisterJob(opts, startImmediately = true) {
   });
 
   job.priority = opts.priority === 'high' && job.autoMax ? 'high' : 'normal';
+  job.acceptedInterceptId = opts.interceptId ? String(opts.interceptId).trim() : '';
   attachJobEvents(job);
   idmFeatures.attachIdmFeatures(job, {
     baseDir: DEFAULT_SAVE_DIR,
@@ -590,7 +639,6 @@ async function loadHistory() {
     await fsp.mkdir(DATA_DIR, { recursive: true });
     loadDeletedItemsRegistry();
     loadSchedulerConfig();
-    loadInterceptQueue();
     const legacyMacHistory = path.join(DATA_DIR, 'history.json');
     const historySource = fs.existsSync(HISTORY_FILE)
       ? HISTORY_FILE
@@ -617,8 +665,10 @@ async function loadHistory() {
             maxConnections: item.maxConnections || 128,
             connectionMode: item.connectionMode,
             headers: item.headers || {},
-            videoQuality: item.videoQuality || 'best'
+            videoQuality: item.videoQuality || 'best',
+            proxyUrl: getEffectiveProxyUrl()
           });
+          job.acceptedInterceptId = typeof item.acceptedInterceptId === 'string' ? item.acceptedInterceptId : '';
           job.priority = item.priority === 'high' && job.autoMax ? 'high' : 'normal';
           job.retryEvents = Number.isFinite(item.retryEvents) ? item.retryEvents : null;
           job.diskWriteLatencyMs = Number.isFinite(item.diskWriteLatencyMs) ? item.diskWriteLatencyMs : null;
@@ -642,7 +692,9 @@ async function loadHistory() {
           job.elapsedMs = item.elapsedMs || 0;
           job.stealCount = item.stealCount || 0;
           job.recycleCount = item.recycleCount || 0;
-          const hasDiskJournal = Boolean(job.stateFilePath && (fs.existsSync(job.stateFilePath) || fs.existsSync(`${job.stateFilePath}.tmp`)));
+          const hasDiskJournal = Boolean(job.stateFilePath && (
+            fs.existsSync(job.stateFilePath) || fs.existsSync(`${job.stateFilePath}.bak`) || fs.existsSync(`${job.stateFilePath}.tmp`)
+          ));
           const legacySummarized = item.segmentsSummarized === undefined && Array.isArray(item.segments) && item.segments.length === 64;
           job.segments = (!item.segmentsSummarized && !legacySummarized && !hasDiskJournal && Array.isArray(item.segments)) ? item.segments : [];
           job._journalLoaded = false;
@@ -670,6 +722,7 @@ async function loadHistory() {
     }
   } catch {}
   await syncExistingDownloads();
+  loadInterceptQueue();
 }
 
 async function syncIdmRegistryItems() {
@@ -778,11 +831,12 @@ async function syncExistingDownloads() {
         const lowerName = ent.name.toLowerCase();
         if (lowerName.startsWith('~$') || lowerName.startsWith('._') ||
             lowerName === 'desktop.ini' || lowerName === 'thumbs.db' || lowerName === '.ds_store' ||
-            /\.(?:hyper\.json(?:\.tmp)?|tmp|part|crdownload|opdownload|download|!ut)$/i.test(lowerName)) continue;
+            /\.(?:hyper\.json(?:\.(?:tmp|bak))?|hls\.hyper\.json(?:\.(?:tmp|bak))?|mux\.tmp\.mp4|video\.tmp|audio\.tmp|tmp|part|crdownload|opdownload|download|!ut)$/i.test(lowerName)) continue;
         const fullPath = path.join(dir, ent.name);
         if (existingPaths.has(fullPath.toLowerCase()) || deletedPaths.has(fullPath.toLowerCase())) continue;
         // Skip partial/managed files belonging to active or historical HTTP jobs
-        if (fs.existsSync(`${fullPath}.hyper.json`) || fs.existsSync(`${fullPath}.hyper.json.tmp`)) continue;
+        if (fs.existsSync(`${fullPath}.hyper.json`) || fs.existsSync(`${fullPath}.hyper.json.bak`) ||
+            fs.existsSync(`${fullPath}.hyper.json.tmp`) || fs.existsSync(`${fullPath}.hls.hyper.json`)) continue;
         let hasManagedJob = false;
         for (const existingJob of jobs.values()) {
           if (existingJob.fileName && existingJob.fileName.toLowerCase() === ent.name.toLowerCase() &&
@@ -838,8 +892,11 @@ async function syncExistingDownloads() {
 function serializeJobsForHistory() {
   return Array.from(jobs.values()).map((j) => {
     const dto = j.toJSON();
+    if (j.acceptedInterceptId) dto.acceptedInterceptId = j.acceptedInterceptId;
     if ((resumeAfterRestart.has(j) || j.recoveryReason === 'storage' && j.recoveryAt != null) && canResumePartial(j)) dto.resumeAfterRestart = true;
-    const hasDiskJournal = Boolean(j.stateFilePath && (fs.existsSync(j.stateFilePath) || fs.existsSync(`${j.stateFilePath}.tmp`)));
+    const hasDiskJournal = Boolean(j.stateFilePath && (
+      fs.existsSync(j.stateFilePath) || fs.existsSync(`${j.stateFilePath}.bak`) || fs.existsSync(`${j.stateFilePath}.tmp`)
+    ));
     if ((dto.status === 'completed' || dto.segmentsSummarized || hasDiskJournal) && Array.isArray(dto.segments) && dto.segments.length > 0) {
       dto.segments = [];
     }
@@ -853,30 +910,35 @@ function serializeJobsForHistory() {
 let saveDebounce = null;
 let historyWriteChain = Promise.resolve();
 let isShuttingDown = false;
-function writeHistoryAtomicAsync() {
-  if (isShuttingDown) return historyWriteChain;
-  historyWriteChain = historyWriteChain.then(async () => {
-    if (isShuttingDown) return;
-    try {
-      await fsp.mkdir(path.dirname(HISTORY_FILE), { recursive: true });
-      const payload = JSON.stringify(serializeJobsForHistory());
-      const tmp = `${HISTORY_FILE}.async.tmp`;
-      await fsp.writeFile(tmp, payload, 'utf8');
-      if (isShuttingDown) {
-        await fsp.unlink(tmp).catch(() => {});
-        return;
-      }
-      await fsp.rename(tmp, HISTORY_FILE);
-      const revision = profileRevision;
-      if (revision !== savedProfileRevision) {
-        const profilesTmp = ORIGIN_PROFILES_FILE + '.tmp';
-        await fsp.writeFile(profilesTmp, JSON.stringify(originProfiles.snapshot()), 'utf8');
-        await fsp.rename(profilesTmp, ORIGIN_PROFILES_FILE);
-        savedProfileRevision = revision;
-      }
-    } catch {}
+function writeHistoryAtomicAsync({ throwOnError = false } = {}) {
+  if (isShuttingDown) {
+    return throwOnError ? Promise.reject(new Error('Server đang tắt')) : historyWriteChain;
+  }
+  const run = historyWriteChain.then(async () => {
+    if (isShuttingDown) {
+      if (throwOnError) throw new Error('Server đang tắt');
+      return;
+    }
+    await fsp.mkdir(path.dirname(HISTORY_FILE), { recursive: true });
+    const payload = JSON.stringify(serializeJobsForHistory());
+    const tmp = `${HISTORY_FILE}.async.tmp`;
+    await fsp.writeFile(tmp, payload, 'utf8');
+    if (isShuttingDown) {
+      await fsp.unlink(tmp).catch(() => {});
+      if (throwOnError) throw new Error('Server đang tắt');
+      return;
+    }
+    await fsp.rename(tmp, HISTORY_FILE);
+    const revision = profileRevision;
+    if (revision !== savedProfileRevision) {
+      const profilesTmp = ORIGIN_PROFILES_FILE + '.tmp';
+      await fsp.writeFile(profilesTmp, JSON.stringify(originProfiles.snapshot()), 'utf8');
+      await fsp.rename(profilesTmp, ORIGIN_PROFILES_FILE);
+      savedProfileRevision = revision;
+    }
   });
-  return historyWriteChain;
+  historyWriteChain = run.catch(() => {});
+  return throwOnError ? run : historyWriteChain;
 }
 
 function scheduleSaveHistory(immediate = false) {
@@ -1268,6 +1330,18 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'URL không hợp lệ (cần http:// hoặc https://)' }, req);
       }
       const rawUrl = body.url.trim();
+      const interceptId = body.interceptId ? String(body.interceptId).trim() : '';
+
+      // Idempotent replay protection for already-accepted intercept IDs (#1)
+      if (interceptId) {
+        for (const existingJob of jobs.values()) {
+          if (existingJob.acceptedInterceptId === interceptId) {
+            await writeHistoryAtomicAsync({ throwOnError: true });
+            acknowledgeInterceptIds([interceptId], 'accepted');
+            return sendJson(res, 200, { ...existingJob.toJSON(), deduplicated: true, replayedIntercept: true }, req);
+          }
+        }
+      }
 
       const requestedDigest = String(body.expectedHash || '').trim().toLowerCase().replace(/^sha-?256[:=]\s*/, '');
       const expectedSha256 = /^[a-f0-9]{64}$/.test(requestedDigest) ? requestedDigest : '';
@@ -1276,7 +1350,11 @@ const server = http.createServer(async (req, res) => {
           if (previous.status !== 'completed' || !previous.filePath || previous.idmChecksum?.actual?.toLowerCase() !== expectedSha256) continue;
           const hashes = await idmFeatures.hashFile(previous.filePath, ['sha256']).catch(() => null);
           if (hashes?.sha256 === expectedSha256) {
-            if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
+            if (interceptId) {
+              previous.acceptedInterceptId = interceptId;
+              await writeHistoryAtomicAsync({ throwOnError: true });
+              acknowledgeInterceptIds([interceptId], 'accepted');
+            }
             return sendJson(res, 200, { ...previous.toJSON(), deduplicated: true, reusedBySha256: true }, req);
           }
         }
@@ -1286,7 +1364,11 @@ const server = http.createServer(async (req, res) => {
       if (!body.forceNew && !body.expectedHash) {
         for (const existingJob of jobs.values()) {
           if (existingJob.url === rawUrl && existingJob.status === 'completed' && existingJob.filePath && fs.existsSync(existingJob.filePath)) {
-            if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
+            if (interceptId) {
+              existingJob.acceptedInterceptId = interceptId;
+              await writeHistoryAtomicAsync({ throwOnError: true });
+              acknowledgeInterceptIds([interceptId], 'accepted');
+            }
             return sendJson(res, 200, { ...existingJob.toJSON(), deduplicated: true }, req);
           }
         }
@@ -1296,30 +1378,39 @@ const server = http.createServer(async (req, res) => {
       const expanded = idmFeatures.expandBatchPattern(rawUrl);
       if (expanded.length > 1) {
         const created = batchQueue.add(expanded, body);
-        if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
+        if (interceptId) {
+          if (created[0]) created[0].acceptedInterceptId = interceptId;
+          await writeHistoryAtomicAsync({ throwOnError: true });
+          acknowledgeInterceptIds([interceptId], 'accepted');
+        }
         return sendJson(res, 201, { batchCount: created.length, jobs: created.map(j => j.toJSON()) }, req);
       }
 
       // Check if URL is a Google Drive folder link
       if (/drive\.google\.com\/drive\/folders\//i.test(rawUrl)) {
-        const folderFiles = await parseGoogleDriveFolder(rawUrl);
+        const folderFiles = await parseGoogleDriveFolder(rawUrl, getEffectiveProxyUrl());
         if (folderFiles.length > 0) {
           const createdJobs = [];
           for (const item of folderFiles) {
             const fileOpts = { ...body, url: item.url, fileName: item.fileName };
             createdJobs.push(createAndRegisterJob(fileOpts, !body.paused));
           }
-          if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
+          if (interceptId) {
+            if (createdJobs[0]) createdJobs[0].acceptedInterceptId = interceptId;
+            await writeHistoryAtomicAsync({ throwOnError: true });
+            acknowledgeInterceptIds([interceptId], 'accepted');
+          }
           return sendJson(res, 201, { batchCount: createdJobs.length, gdriveFolder: true, jobs: createdJobs.map(j => j.toJSON()) }, req);
         }
       }
       const startNow = !body.paused;
       const job = createAndRegisterJob(body, startNow);
-      if (body.interceptId) {
-        acknowledgeInterceptIds([body.interceptId], 'accepted');
-      }
       if (!startNow) {
         job.status = 'paused';
+      }
+      if (interceptId) {
+        await writeHistoryAtomicAsync({ throwOnError: true });
+        acknowledgeInterceptIds([interceptId], 'accepted');
       }
       return sendJson(res, 201, job.toJSON(), req);
     } catch (e) {
@@ -1342,7 +1433,8 @@ const server = http.createServer(async (req, res) => {
         url: rawUrl,
         saveDir,
         headers: stripCrossOriginSensitiveHeaders(body.headers || {}, body.headersOrigin || rawUrl, rawUrl),
-        enforceSafeUrl: !isBenchUrl
+        enforceSafeUrl: !isBenchUrl,
+        proxyUrl: getEffectiveProxyUrl()
       });
       tmpJob.getOriginCooldown = getOriginCooldown;
       tmpJob.on('origin-cooldown', noteOriginCooldown);
@@ -1370,7 +1462,7 @@ const server = http.createServer(async (req, res) => {
           isZip: false
         }, req);
       } else {
-        const cloud = await CloudResolver.resolve(rawUrl);
+        const cloud = await CloudResolver.resolve(rawUrl, { proxyUrl: getEffectiveProxyUrl() });
         if (cloud && cloud.url) {
           targetUrl = cloud.url;
         }
@@ -1418,6 +1510,9 @@ const server = http.createServer(async (req, res) => {
         totalBytes = job.totalBytes || 0;
         headers = job.headers || {};
       } else if (body.url && /^https?:\/\//i.test(String(body.url))) {
+        if (getEffectiveProxyUrl()) {
+          return sendJson(res, 400, { error: 'Chế độ Proxy chưa hỗ trợ xem trước ZIP từ xa trực tiếp (tránh lộ IP gốc)' }, req);
+        }
         url = String(body.url).trim();
         await idmFeatures.assertSafeRemoteUrl(url);
       } else {
@@ -1487,6 +1582,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (body.proxyUrl !== undefined) {
         schedulerConfig.proxyUrl = body.proxyUrl ? normalizeProxyUrl(body.proxyUrl) : '';
+      }
+      if (schedulerConfig.proxyMode === 'manual' && !schedulerConfig.proxyUrl) {
+        return sendJson(res, 400, { error: 'Chế độ Proxy thủ công cần địa chỉ Proxy hợp lệ' }, req);
+      }
+      const effProxy = getEffectiveProxyUrl();
+      for (const j of jobs.values()) {
+        if (j.status !== 'completed') j.proxyUrl = effProxy;
       }
       await saveSchedulerConfig();
       return sendJson(res, 200, {
@@ -1625,7 +1727,7 @@ const server = http.createServer(async (req, res) => {
       let cleanFn = sanitizeOptionalFileName(body.fileName || '');
       if (isGenericFileName(cleanFn)) cleanFn = '';
       let targetCleanUrl = cleanUrl;
-      const cloud = await CloudResolver.resolve(targetCleanUrl);
+      const cloud = await CloudResolver.resolve(targetCleanUrl, { proxyUrl: getEffectiveProxyUrl() });
       if (cloud && cloud.url) {
         targetCleanUrl = cloud.url;
       }
@@ -1652,14 +1754,11 @@ const server = http.createServer(async (req, res) => {
         state: 'pending',
         leaseUntil: 0
       };
-      interceptQueue.push(item);
-      if (interceptQueue.length > 100) interceptQueue.splice(0, interceptQueue.length - 100);
       try {
-        saveInterceptQueue();
+        enqueueInterceptItem(item);
       } catch (persistErr) {
-        const idx = interceptQueue.findIndex(x => x.id === item.id);
-        if (idx >= 0) interceptQueue.splice(idx, 1);
-        return sendJson(res, 500, { error: 'Không lưu được hàng đợi bắt link: ' + persistErr.message }, req);
+        const statusCode = persistErr && persistErr.statusCode === 429 ? 429 : 500;
+        return sendJson(res, statusCode, { error: persistErr.message }, req);
       }
       for (const client of sseClients) {
         try {
@@ -1791,12 +1890,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  const actionMatch = /^\/api\/jobs\/([^/]+)\/(pause|resume|restart|open-folder|open-file|refresh-url|antivirus-scan|checksum|priority)$/.exec(pathname);
+  const actionMatch = /^\/api\/jobs\/([^/]+)\/(pause|resume|restart|finalize-live|open-folder|open-file|refresh-url|antivirus-scan|checksum|priority)$/.exec(pathname);
   if (actionMatch && req.method === 'POST') {
     const id = decodeURIComponent(actionMatch[1]);
     const action = actionMatch[2];
     const job = jobs.get(id);
     if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
+
+    if (action === 'finalize-live') {
+      job.stopLiveStream();
+      return sendJson(res, 200, { ok: true, id: job.id, status: job.status }, req);
+    }
 
     if (action === 'priority') {
       if (!job.autoMax) return sendJson(res, 409, { error: 'Ưu tiên kết nối áp dụng cho lượt tải Auto Max' }, req);
@@ -2182,10 +2286,15 @@ function startBrowserSqliteDownloadWatcher() {
             category: cat,
             saveDir: path.join(DEFAULT_SAVE_DIR, cat),
             source: `${b.name} Auto-Intercept`,
-            timestamp: Date.now()
+            timestamp: Date.now(),
+            state: 'pending',
+            leaseUntil: 0
           };
-          interceptQueue.push(item);
-          if (interceptQueue.length > 100) interceptQueue.splice(0, interceptQueue.length - 100);
+          try {
+            enqueueInterceptItem(item);
+          } catch {
+            continue;
+          }
           for (const client of sseClients) {
             try {
               client.write(`data: ${JSON.stringify({ type: 'intercept', item })}\n\n`);

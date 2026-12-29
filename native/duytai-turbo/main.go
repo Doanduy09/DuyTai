@@ -29,7 +29,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "8.0.0"
+	turboAppVersion   = "8.0.1"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -119,7 +119,7 @@ type OutEvent struct {
 	TotalBytes           int64            `json:"totalBytes,omitempty"`
 	ProbeTotalBytes      int64            `json:"probeTotalBytes,omitempty"`
 	DownloadedBytes      int64            `json:"downloadedBytes,omitempty"`
-	ContiguousCommitted  int64            `json:"contiguousCommitted,omitempty"`
+	ContiguousCommitted  *int64           `json:"contiguousCommitted,omitempty"`
 	AcceptRanges         bool             `json:"acceptRanges,omitempty"`
 	ETag                 string           `json:"etag,omitempty"`
 	LastModified         string           `json:"lastModified,omitempty"`
@@ -377,6 +377,7 @@ type TurboEngine struct {
 	canceledRequested bool
 	fatalErr          error
 	fatalStatusCode   int
+	proxyInitErr      error
 
 	autoVerifiedConnections int
 	originCooldownUntil     int64
@@ -454,34 +455,48 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	checkRedir := makeRedirectChecker(initOrigin, origHeaders, enforceSafe)
 
 	var proxyFn func(*http.Request) (*url.URL, error)
+	var proxyInitErr error
 	dialFn := dialer.DialContext
 	if rawProxy := strings.TrimSpace(cfg.ProxyURL); rawProxy != "" {
-		if pu, perr := url.Parse(rawProxy); perr == nil && pu.Host != "" {
+		pu, perr := url.Parse(rawProxy)
+		if perr != nil || pu == nil || pu.Host == "" {
+			proxyInitErr = fmt.Errorf("invalid proxy URL configured (refusing direct connection)")
+		} else {
 			scheme := strings.ToLower(pu.Scheme)
 			proxyCopy := *pu
 			switch scheme {
 			case "http", "https":
-				// Dial the user-configured proxy directly while enforcing SSRF checks on the target URL.
-				dialFn = dialer.baseDialer.DialContext
-				proxyFn = func(req *http.Request) (*url.URL, error) {
-					if req != nil && req.URL != nil {
-						host := strings.Trim(strings.ToLower(req.URL.Hostname()), "[]")
-						port := req.URL.Port()
-						if (host == "127.0.0.1" || host == "localhost" || host == "::1") && port == "17890" {
+				if enforceSafe {
+					// Strict SSRF: resolve locally, block private/daemon targets, and tunnel via CONNECT to the pinned numeric IP (#5).
+					dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						h, p, serr := net.SplitHostPort(addr)
+						if serr != nil {
+							return nil, serr
+						}
+						hl := strings.Trim(strings.ToLower(h), "[]")
+						if (hl == "127.0.0.1" || hl == "localhost" || hl == "::1") && p == "17890" {
 							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
 						}
-						if enforceSafe {
-							if !isHostPublic(req.URL.String()) {
-								return nil, fmt.Errorf("SSRF blocked private/local target: %s", req.URL.Hostname())
-							}
-							if _, rerr := dialer.resolveVetted(req.Context(), req.URL.Hostname()); rerr != nil {
-								return nil, rerr
+						ips, rerr := dialer.resolveVetted(ctx, h)
+						if rerr != nil {
+							return nil, rerr
+						}
+						return dialer.dialHTTPConnectProxy(ctx, &proxyCopy, net.JoinHostPort(ips[0].String(), p))
+					}
+				} else {
+					dialFn = dialer.baseDialer.DialContext
+					proxyFn = func(req *http.Request) (*url.URL, error) {
+						if req != nil && req.URL != nil {
+							host := strings.Trim(strings.ToLower(req.URL.Hostname()), "[]")
+							port := req.URL.Port()
+							if (host == "127.0.0.1" || host == "localhost" || host == "::1") && port == "17890" {
+								return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
 							}
 						}
+						return &proxyCopy, nil
 					}
-					return &proxyCopy, nil
 				}
-			case "socks5":
+			case "socks5", "socks5h":
 				dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
 					targetAddr := addr
 					if h, p, serr := net.SplitHostPort(addr); serr == nil {
@@ -490,30 +505,18 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
 						}
 						if enforceSafe {
+							// Strict SSRF: pin validated numeric IP on both socks5 and socks5h (#5).
 							ips, rerr := dialer.resolveVetted(ctx, h)
 							if rerr != nil {
 								return nil, rerr
 							}
-							// Pin validated numeric IP to prevent proxy-side DNS rebinding.
 							targetAddr = net.JoinHostPort(ips[0].String(), p)
 						}
 					}
 					return dialer.dialSOCKS5(ctx, &proxyCopy, network, targetAddr)
 				}
-			case "socks5h":
-				// Remote DNS: block local/private IP literals & .local/localhost without forcing local DNS resolution.
-				dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					if h, p, serr := net.SplitHostPort(addr); serr == nil {
-						hl := strings.Trim(strings.ToLower(h), "[]")
-						if (hl == "127.0.0.1" || hl == "localhost" || hl == "::1") && p == "17890" {
-							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
-						}
-						if enforceSafe && !isHostPublic("http://"+addr) {
-							return nil, fmt.Errorf("SSRF blocked private/local target: %s", h)
-						}
-					}
-					return dialer.dialSOCKS5(ctx, &proxyCopy, network, addr)
-				}
+			default:
+				proxyInitErr = fmt.Errorf("unsupported proxy scheme %q (refusing direct connection)", scheme)
 			}
 		}
 	}
@@ -566,6 +569,7 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 		admittedConns:    minInt(16, cfg.MaxConnections),
 		targetConns:      cfg.MaxConnections,
 		connectionBudget: cfg.ConnectionBudget,
+		proxyInitErr:     proxyInitErr,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	e.originCooldownUntil = cfg.InitialOriginCooldown
@@ -1329,9 +1333,22 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 	sErr := tf.Sync()
 	cErr := tf.Close()
 	if wErr == nil && sErr == nil && cErr == nil {
-		// P0-09: Maintain 2-generation .hyper.json.bak before atomic rename over live journal
+		// #17: Only rotate primary -> .bak atomically when primary is valid JSON with segments!
 		if prevData, rerr := os.ReadFile(e.stateFilePath); rerr == nil && len(prevData) > 0 {
-			_ = os.WriteFile(bakPath, prevData, 0o600)
+			var prevJF JournalFile
+			if json.Unmarshal(prevData, &prevJF) == nil && len(prevJF.Segments) > 0 {
+				bakTmp := bakPath + ".tmp"
+				if bf, berr := openFileShared(bakTmp, true, true); berr == nil {
+					_, bwErr := bf.Write(prevData)
+					bsErr := bf.Sync()
+					bcErr := bf.Close()
+					if bwErr == nil && bsErr == nil && bcErr == nil {
+						_ = renameWithRetry(bakTmp, bakPath)
+					} else {
+						_ = os.Remove(bakTmp)
+					}
+				}
+			}
 		}
 		_ = renameWithRetry(tmpPath, e.stateFilePath)
 		e.lastJournalAt = time.Now()
@@ -2663,7 +2680,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				e.emitter.EmitProgress(OutEvent{
 					Type:                 "progress",
 					DownloadedBytes:      curBytes,
-					ContiguousCommitted:  contigCommit,
+					ContiguousCommitted:  &contigCommit,
 					TotalBytes:           e.totalBytes,
 					CurrentSpeedBps:      curSpd,
 					PeakSpeedBps:         e.peakSpeedBps.Load(),
@@ -2710,6 +2727,10 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 }
 
 func (e *TurboEngine) Run() int {
+	if e.proxyInitErr != nil {
+		e.emitter.EmitCritical(OutEvent{Type: "error", Error: e.proxyInitErr.Error()})
+		return 1
+	}
 	// 1. Open Connection #1 immediately with `Range: bytes=0-` (Zero-Startup-Tax!)
 	resp0, wireEnd0, cancel0, shouldFallback, err := e.startInitialRequest()
 	if err != nil {

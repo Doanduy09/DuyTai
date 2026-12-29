@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -425,9 +426,24 @@ func TestContiguousCommittedAndBackupJournalRecovery(t *testing.T) {
 		t.Fatalf("expected contiguous committed prefix 140, got %d", got)
 	}
 
-	// Write valid journal -> write second time to populate .bak -> corrupt primary -> recover from .bak
+	// Write valid journal -> write second time to populate .bak -> corrupt primary -> save again must NOT overwrite .bak (#17)
 	e.saveJournal(false, false)
 	e.saveJournal(false, false)
+	if err := os.WriteFile(journalPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bakDataBefore, err := os.ReadFile(journalPath + ".bak")
+	if err != nil || len(bakDataBefore) == 0 {
+		t.Fatalf("expected valid .bak before corrupt-primary save: %v", err)
+	}
+	e.saveJournal(false, false)
+	if _, err := os.ReadFile(journalPath + ".bak"); err != nil {
+		t.Fatal(err)
+	}
+	var bakJF JournalFile
+	if err := json.Unmarshal(bakDataBefore, &bakJF); err != nil || len(bakJF.Segments) == 0 {
+		t.Fatal("expected .bak to remain valid JSON after corrupt-primary rotation guard")
+	}
 	if err := os.WriteFile(journalPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -469,11 +485,25 @@ func TestProxySSRFBlocksPrivateTargetWhileAllowingLocalProxy(t *testing.T) {
 		EnforceSafeURL: true,
 		ProxyURL:       "http://127.0.0.1:7890",
 	}, em)
-	req, err := http.NewRequest("GET", "http://127.0.0.1:9999/secret.bin", nil)
-	if err != nil {
-		t.Fatal(err)
+	// Strict SSRF mode routes HTTP proxy via DialContext CONNECT tunnel to pinned numeric IP (#5)
+	if eng.transports[0].Proxy != nil {
+		t.Fatal("expected strict SSRF HTTP proxy to use pinned CONNECT DialContext instead of hostname forwarding")
 	}
-	if _, err := eng.transports[0].Proxy(req); err == nil {
+	if _, err := eng.transports[0].DialContext(context.Background(), "tcp", "127.0.0.1:9999"); err == nil {
 		t.Fatal("expected SSRF guard to block private/loopback target even when HTTP proxy is configured")
+	}
+
+	// Invalid/unsupported proxy scheme must fail closed without opening direct connection (#4)
+	em2 := newEmitter()
+	defer em2.Close()
+	badEng := newTurboEngine(StartConfig{
+		ID:             "bad-proxy-test",
+		URL:            "http://example.com/file.bin",
+		SaveDir:        t.TempDir(),
+		MaxConnections: 2,
+		ProxyURL:       "invalid://missing-manual-proxy",
+	}, em2)
+	if code := badEng.Run(); code == 0 || badEng.proxyInitErr == nil {
+		t.Fatalf("expected invalid proxy to fail closed (code=%d, err=%v)", code, badEng.proxyInitErr)
 	}
 }

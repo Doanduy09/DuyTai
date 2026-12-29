@@ -66,6 +66,8 @@ class DuytaiEngine(
         @Volatile var customHeaders: Map<String, String> = emptyMap(),
         val autoMax: Boolean = false
     ) {
+        val initialOriginUrl: String = rawUrl
+        val initialHeaders: Map<String, String> = customHeaders.toMap()
         @Volatile var resolvedUrl: String = rawUrl
         @Volatile var fileName: String = FormatCatalog.sanitizeFileName(customFileName ?: guessName(rawUrl))
         @Volatile var category: String = FormatCatalog.categorize(fileName, rawUrl)
@@ -421,10 +423,11 @@ class DuytaiEngine(
         baseHeaders: Map<String, String>,
         extraHeaders: Map<String, String>,
         timeoutMs: Int,
-        maxRedirects: Int = 8
+        maxRedirects: Int = 8,
+        credentialOriginUrl: String = startUrl
     ): Pair<HttpURLConnection, String> {
         var currentUrl = startUrl
-        val origParsed = URL(startUrl)
+        val origParsed = URL(credentialOriginUrl)
         val origOrigin = "${origParsed.protocol.lowercase()}://${origParsed.host.lowercase()}:${if (origParsed.port >= 0) origParsed.port else origParsed.defaultPort}"
 
         for (hop in 0..maxRedirects) {
@@ -441,7 +444,7 @@ class DuytaiEngine(
                 setRequestProperty("User-Agent", USER_AGENT)
                 baseHeaders.forEach { (k, v) ->
                     val lk = k.lowercase()
-                    if (sameOrigin || (lk != "cookie" && lk != "authorization" && lk != "proxy-authorization")) {
+                    if (sameOrigin || !SENSITIVE_HEADERS.contains(lk)) {
                         setRequestProperty(k, v)
                     }
                 }
@@ -470,10 +473,7 @@ class DuytaiEngine(
         val origKey = "${orig.protocol.lowercase()}://${orig.host.lowercase()}:${if (orig.port >= 0) orig.port else orig.defaultPort}"
         val tgtKey = "${tgt.protocol.lowercase()}://${tgt.host.lowercase()}:${if (tgt.port >= 0) tgt.port else tgt.defaultPort}"
         if (origKey == tgtKey) return baseHeaders
-        return baseHeaders.filterKeys { k ->
-            val lk = k.lowercase()
-            lk != "cookie" && lk != "authorization" && lk != "proxy-authorization"
-        }
+        return baseHeaders.filterKeys { k -> !SENSITIVE_HEADERS.contains(k.lowercase()) }
     }
 
     private fun executeHlsDownload(job: ManagedJob) {
@@ -490,6 +490,9 @@ class DuytaiEngine(
         var mediaUrl = masterFinalUrl
         var mediaText = masterText
         if (masterText.contains("#EXT-X-STREAM-INF")) {
+            if (Regex("""#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=""", RegexOption.IGNORE_CASE).containsMatchIn(masterText)) {
+                throw UnsupportedOperationException("Android chưa hỗ trợ luồng HLS có kênh âm thanh tách rời (#EXT-X-MEDIA:TYPE=AUDIO); vui lòng tải bằng Duytai Desktop")
+            }
             val variantUrl = selectBestHlsVariant(masterText, masterFinalUrl)
             if (variantUrl != null) {
                 val varHeaders = headersForOrigin(job.rawUrl, variantUrl, job.customHeaders)
@@ -509,6 +512,9 @@ class DuytaiEngine(
         }
         if (mediaText.contains("#EXT-X-BYTERANGE:", ignoreCase = true) || mediaText.contains("#EXT-X-MAP:", ignoreCase = true)) {
             throw UnsupportedOperationException("Android chưa hỗ trợ luồng HLS byte-range/fMP4 (#EXT-X-BYTERANGE/#EXT-X-MAP); vui lòng tải bằng Duytai Desktop")
+        }
+        if (!Regex("""#EXT-X-ENDLIST\b""", RegexOption.IGNORE_CASE).containsMatchIn(mediaText)) {
+            throw UnsupportedOperationException("Android chưa hỗ trợ ghi luồng HLS trực tiếp (không có #EXT-X-ENDLIST); vui lòng tải bằng Duytai Desktop")
         }
         val segUrls = parseHlsMediaSegments(mediaText, mediaUrl)
         if (segUrls.isEmpty()) throw IllegalStateException("Playlist HLS không có phân đoạn hợp lệ")
@@ -588,11 +594,12 @@ class DuytaiEngine(
         var headLen = -1L
         runCatching {
             val (headConn, finalUrl) = openConnectionFollowingRedirects(
-                job.resolvedUrl, "HEAD", job.customHeaders, emptyMap(), 12_000
+                job.resolvedUrl, "HEAD", job.initialHeaders, emptyMap(), 12_000, credentialOriginUrl = job.initialOriginUrl
             )
             try {
                 val code = headConn.responseCode
                 job.resolvedUrl = finalUrl
+                job.customHeaders = headersForOrigin(job.initialOriginUrl, finalUrl, job.initialHeaders)
                 val len = headConn.contentLengthLong
                 val rangesHeader = headConn.getHeaderField("Accept-Ranges") ?: ""
                 val disp = headConn.getHeaderField("Content-Disposition")
@@ -613,7 +620,7 @@ class DuytaiEngine(
         }
 
         val (rangeConn, finalUrl) = openConnectionFollowingRedirects(
-            job.resolvedUrl, "GET", job.customHeaders, mapOf("Range" to "bytes=0-0"), 12_000
+            job.resolvedUrl, "GET", job.initialHeaders, mapOf("Range" to "bytes=0-0"), 12_000, credentialOriginUrl = job.initialOriginUrl
         )
         try {
             val code = rangeConn.responseCode
@@ -621,6 +628,7 @@ class DuytaiEngine(
                 throw IllegalStateException("Máy chủ trả về lỗi HTTP $code")
             }
             job.resolvedUrl = finalUrl
+            job.customHeaders = headersForOrigin(job.initialOriginUrl, finalUrl, job.initialHeaders)
             applyContentDisposition(job, rangeConn.getHeaderField("Content-Disposition"))
             rangeConn.getHeaderField("ETag")?.takeIf { it.isNotBlank() }?.let { job.etag = it }
             rangeConn.getHeaderField("Last-Modified")?.takeIf { it.isNotBlank() }?.let { job.lastModified = it }
@@ -1302,7 +1310,8 @@ class DuytaiEngine(
     )
 
     companion object {
-        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 15) Duytai-Engine/8.0"
+        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 15) Duytai-Engine/8.0.1"
+        private val SENSITIVE_HEADERS = setOf("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token")
 
         /** RTT-aware AutoMax ramp with warmup guard and 2-window plateau confirmation. */
         fun stepAutoMax(

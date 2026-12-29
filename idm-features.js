@@ -306,6 +306,9 @@ class ProgressiveHasher {
       return Promise.resolve(); // yield disk IOPS to active network-to-disk writes
     }
     const target = limit != null ? limit : this._completedPrefix();
+    if (target < this.offset) {
+      this.reset();
+    }
     if (target <= this.offset || !this.job.filePath || !fs.existsSync(this.job.filePath)) return Promise.resolve();
     const myGen = this._gen;
     const startOff = this.offset;

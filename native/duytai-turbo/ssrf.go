@@ -2,7 +2,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -164,7 +167,7 @@ func (d *safeDialer) avgLatencyMs() int64 {
 	return int64(sum / float64(len(d.ipLatencyMs)))
 }
 
-// dialSOCKS5 establishes an RFC 1928 SOCKS5 tunnel without external dependencies.
+// dialSOCKS5 establishes an RFC 1928 SOCKS5 tunnel with bounded handshake deadline and cancellation safety.
 func (d *safeDialer) dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, addr string) (net.Conn, error) {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil, fmt.Errorf("unsupported SOCKS5 network: %s", network)
@@ -177,10 +180,17 @@ func (d *safeDialer) dialSOCKS5(ctx context.Context, proxyURL *url.URL, network,
 	if err != nil {
 		return nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-		defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	// Bounded handshake deadline even when ctx has no deadline (#20)
+	handshakeDeadline := time.Now().Add(12 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
 	}
+	_ = conn.SetDeadline(handshakeDeadline)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		stopCancel()
+		_ = conn.SetDeadline(time.Time{})
+	}()
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		_ = conn.Close()
@@ -294,6 +304,74 @@ func (d *safeDialer) dialSOCKS5(ctx context.Context, proxyURL *url.URL, network,
 	if _, err := io.CopyN(io.Discard, conn, int64(skipLen)); err != nil {
 		_ = conn.Close()
 		return nil, err
+	}
+	return conn, nil
+}
+
+// dialHTTPConnectProxy establishes an HTTP/HTTPS CONNECT tunnel to targetAddr (supports IP-pinned targets).
+func (d *safeDialer) dialHTTPConnectProxy(ctx context.Context, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
+	defaultPort := "80"
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		defaultPort = "443"
+	}
+	proxyAddr := proxyURL.Host
+	if proxyURL.Port() == "" {
+		proxyAddr = net.JoinHostPort(proxyURL.Hostname(), defaultPort)
+	}
+	rawConn, err := d.baseDialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	conn := rawConn
+	handshakeDeadline := time.Now().Add(12 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	_ = conn.SetDeadline(handshakeDeadline)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		stopCancel()
+		_ = conn.SetDeadline(time.Time{})
+	}()
+
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: proxyURL.Hostname(), MinVersion: tls.VersionTLS12})
+		if err := tlsConn.Handshake(); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		conn = tlsConn
+	}
+
+	var b strings.Builder
+	b.WriteString("CONNECT ")
+	b.WriteString(targetAddr)
+	b.WriteString(" HTTP/1.1\r\nHost: ")
+	b.WriteString(targetAddr)
+	b.WriteString("\r\nProxy-Connection: keep-alive\r\n")
+	if proxyURL.User != nil {
+		user := proxyURL.User.Username()
+		pass, _ := proxyURL.User.Password()
+		tok := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		b.WriteString("Proxy-Authorization: Basic ")
+		b.WriteString(tok)
+		b.WriteString("\r\n")
+	}
+	b.WriteString("\r\n")
+	if _, err := io.WriteString(conn, b.String()); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = conn.Close()
+		return nil, fmt.Errorf("HTTP proxy CONNECT failed: %s", resp.Status)
 	}
 	return conn, nil
 }

@@ -12,7 +12,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 
-const { DownloadJob } = require('../engine');
+const { DownloadJob, CloudResolver, parseGoogleDriveFolder } = require('../engine');
 const idmFeatures = require('../idm-features');
 const { makeRepairManifest, readRepairManifest, repairWithManifest, requestBlock } = require('../verified-repair');
 
@@ -348,4 +348,65 @@ test('v8.0 Parallel multi-mirror repairWithManifest repairs 16 damaged blocks co
   assert.ok(peakInFlight >= 4, `Expected parallel repair concurrency >= 4, got ${peakInFlight}`);
   assert.equal(res.sha256, sha256(goodBuf));
   assert.equal(sha256(await fsp.readFile(outPath)), sha256(goodBuf));
+});
+
+test('v8.0.1 Round-2 hardening: strict Content-Range mismatch rejected, malformed BYTERANGE rejected, ProgressiveHasher resets on regression', async (t) => {
+  const dir = mkTmp('duytai-v801-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/bad-cr.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      return res.end('#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:10@0\ndata.bin\n#EXT-X-ENDLIST\n');
+    }
+    if (req.url === '/bad-syntax.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      return res.end('#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:10\ndata.bin\n#EXT-X-ENDLIST\n');
+    }
+    if (req.url === '/data.bin') {
+      // Deliberately return equal-length (10 bytes) WRONG Content-Range offset 5-14 instead of 0-9!
+      res.writeHead(206, { 'Content-Range': 'bytes 5-14/100', 'Content-Length': '10' });
+      return res.end(Buffer.alloc(10, 0x55));
+    }
+    res.writeHead(404).end();
+  });
+  srv.listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  t.after(() => new Promise(r => srv.close(r)));
+  const port = srv.address().port;
+
+  // 1) Wrong offset equal-length Content-Range MUST fail
+  const j1 = new DownloadJob({ url: `http://127.0.0.1:${port}/bad-cr.m3u8`, saveDir: dir, fileName: 'badcr.ts', maxConnections: 1 });
+  assert.equal(await (j1.start(), waitTerminal(j1)), 'error');
+  assert.match(j1.error || '', /Content-Range mismatch/i);
+
+  // 2) Missing @offset on first EXT-X-BYTERANGE MUST fail
+  const j2 = new DownloadJob({ url: `http://127.0.0.1:${port}/bad-syntax.m3u8`, saveDir: dir, fileName: 'badsyn.ts', maxConnections: 1 });
+  assert.equal(await (j2.start(), waitTerminal(j2)), 'error');
+  assert.match(j2.error || '', /offset/i);
+
+  // 3) ProgressiveHasher auto-resets when _nativeContiguousCommitted regresses to 0
+  const fp = path.join(dir, 'reg.bin');
+  const buf = crypto.randomBytes(64 * 1024);
+  await fsp.writeFile(fp, buf);
+  const pJob = { filePath: fp, segments: [], _nativeContiguousCommitted: 32 * 1024, _globalPendingWriteBytes: 0, _ewmaWriteMs: 1 };
+  const hasher = new idmFeatures.ProgressiveHasher(pJob, 'sha256');
+  await hasher.pump();
+  assert.equal(hasher.offset, 32 * 1024);
+  pJob._nativeContiguousCommitted = 0;
+  await hasher.pump();
+  assert.equal(hasher.offset, 0);
+  const finalHash = await hasher.finalize(buf.length);
+  assert.equal(finalHash, sha256(buf));
+});
+
+test('v8.0.1 Round-3 hardening: MediaFire and GDrive folder resolvers fail closed when proxyUrl is configured', async () => {
+  await assert.rejects(
+    () => CloudResolver.resolve('https://www.mediafire.com/file/abc123def456/test.zip/file', { proxyUrl: 'http://127.0.0.1:9999' }),
+    /Proxy/i
+  );
+  await assert.rejects(
+    () => parseGoogleDriveFolder('https://drive.google.com/drive/folders/1YqO8XeoYy_CYx3t-j_SufnTMDJ0PbPKx', 'http://127.0.0.1:9999'),
+    /Proxy/i
+  );
 });

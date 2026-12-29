@@ -370,7 +370,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 const recentHandoffs = new Map();
 const bypassFallbackUrls = new Map();
+const inFlightNonGetRequests = new Map(); // requestId -> { url, tabId, ts }
 const recentNonGetRequests = new Map(); // P1-13: protect POST/PUT/non-GET downloads from destructive cancel
+const NON_GET_GRACE_MS = 120000;
 const tabMediaRegistry = new Map(); // P0-08: cross-frame webRequest media candidates by tabId
 const MAX_MEDIA_PER_TAB = 20;
 const MEDIA_SEGMENT_EXCLUDE_RE = /(?:\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])|[?&](?:bytestart|sq)=)/i;
@@ -378,6 +380,42 @@ const STREAM_MANIFEST_URL_RE = /\.(?:m3u8|mpd)(?:$|[?#])/i;
 const STREAM_MANIFEST_MIME_RE = /^(?:application\/(?:vnd\.apple\.mpegurl|x-mpegurl|dash\+xml)|audio\/(?:x-)?mpegurl)/i;
 const DIRECT_MEDIA_MIME_RE = /^(?:video|audio)\//i;
 const MIN_DIRECT_MEDIA_BYTES = 1024 * 1024;
+
+function persistNonGetUrls() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const entries = Array.from(recentNonGetRequests.entries()).slice(-100);
+      chrome.storage.session.set({ nonGetProtected: entries }, safeErr);
+    }
+  } catch (_) {}
+}
+
+async function hydrateNonGetUrls() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get('nonGetProtected');
+      if (data && Array.isArray(data.nonGetProtected)) {
+        const now = Date.now();
+        for (const [k, ts] of data.nonGetProtected) {
+          if (now - ts <= NON_GET_GRACE_MS && !recentNonGetRequests.has(k)) {
+            recentNonGetRequests.set(k, ts);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+}
+hydrateNonGetUrls().catch(() => {});
+
+function touchNonGetKey(key, ts = Date.now()) {
+  if (recentNonGetRequests.has(key)) recentNonGetRequests.delete(key);
+  recentNonGetRequests.set(key, ts);
+  while (recentNonGetRequests.size > 500) {
+    const firstKey = recentNonGetRequests.keys().next().value;
+    if (!firstKey) break;
+    recentNonGetRequests.delete(firstKey);
+  }
+}
 
 function recordTabMedia(tabId, entry) {
   if (!Number.isInteger(tabId) || tabId < 0 || !entry || !entry.url) return;
@@ -425,19 +463,32 @@ if (chrome.webRequest) {
   chrome.webRequest.onBeforeRequest.addListener(details => {
     if (!details || !details.url) return;
     if (details.method && details.method.toUpperCase() !== 'GET' && details.method.toUpperCase() !== 'HEAD') {
-      const now = pruneMap(recentNonGetRequests, 60000);
-      recentNonGetRequests.set(`${details.tabId}|${details.url}`, now);
-      recentNonGetRequests.set(details.url, now);
-      while (recentNonGetRequests.size > 500) {
-        const firstKey = recentNonGetRequests.keys().next().value;
-        if (!firstKey) break;
-        recentNonGetRequests.delete(firstKey);
+      const now = pruneMap(recentNonGetRequests, NON_GET_GRACE_MS);
+      if (details.requestId) {
+        inFlightNonGetRequests.set(details.requestId, { url: details.url, tabId: details.tabId, ts: now });
       }
+      touchNonGetKey(`${details.tabId}|${details.url}`, now);
+      touchNonGetKey(details.url, now);
+      persistNonGetUrls();
     }
   }, { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'other'] });
 
+  const finalizeNonGet = details => {
+    if (!details || !details.requestId) return;
+    const rec = inFlightNonGetRequests.get(details.requestId);
+    if (!rec) return;
+    inFlightNonGetRequests.delete(details.requestId);
+    const now = Date.now();
+    touchNonGetKey(`${rec.tabId}|${rec.url}`, now);
+    touchNonGetKey(rec.url, now);
+    persistNonGetUrls();
+  };
+  if (chrome.webRequest.onCompleted) chrome.webRequest.onCompleted.addListener(finalizeNonGet, { urls: ['<all_urls>'] });
+  if (chrome.webRequest.onErrorOccurred) chrome.webRequest.onErrorOccurred.addListener(finalizeNonGet, { urls: ['<all_urls>'] });
+
   chrome.webRequest.onHeadersReceived.addListener(details => {
     if (!details || !isValidExternalHttpUrl(details.url) || details.tabId < 0) return;
+    if (details.method && details.method.toUpperCase() !== 'GET') return; // #22: never offer non-GET bodies as replayable GET streams
     if (details.statusCode < 200 || details.statusCode >= 300) return;
     const url = details.url;
     if (MEDIA_SEGMENT_EXCLUDE_RE.test(url)) return;
@@ -477,8 +528,11 @@ if (chrome.webRequest) {
 }
 
 function isNonGetDownload(item) {
-  pruneMap(recentNonGetRequests, 60000);
+  pruneMap(recentNonGetRequests, NON_GET_GRACE_MS);
   const urls = [item.url, item.finalUrl].filter(Boolean);
+  for (const rec of inFlightNonGetRequests.values()) {
+    if (urls.includes(rec.url)) return true;
+  }
   for (const u of urls) {
     if (recentNonGetRequests.has(u)) return true;
     for (const key of recentNonGetRequests.keys()) {
@@ -544,7 +598,8 @@ chrome.downloads.onCreated.addListener(async item => {
   if (consumeBypassFallback(url) || (origUrl && origUrl !== url && consumeBypassFallback(origUrl))) return;
   const isHtmlOnly = item.mime && /^(text\/html|application\/xhtml\+xml)$/i.test(item.mime) && !EXT_RE.test(url) && !EXT_RE.test(item.filename || '');
   if (isHtmlOnly) return;
-  // P1-13: Never cancel non-replayable POST/PUT downloads
+  // P1-13: Never cancel non-replayable POST/PUT downloads (hydrate persisted list after SW wake)
+  await hydrateNonGetUrls();
   if (isNonGetDownload(item)) return;
 
   // Pause socket Chrome ngay lập tức để không tải song song tốn băng thông
