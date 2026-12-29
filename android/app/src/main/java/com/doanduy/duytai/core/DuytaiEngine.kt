@@ -63,7 +63,8 @@ class DuytaiEngine(
         val rawUrl: String,
         val maxConnections: Int,
         val customFileName: String? = null,
-        val customHeaders: Map<String, String> = emptyMap()
+        @Volatile var customHeaders: Map<String, String> = emptyMap(),
+        val autoMax: Boolean = false
     ) {
         @Volatile var resolvedUrl: String = rawUrl
         @Volatile var fileName: String = FormatCatalog.sanitizeFileName(customFileName ?: guessName(rawUrl))
@@ -88,6 +89,7 @@ class DuytaiEngine(
         val activeConnections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
         val segmentConnections = ConcurrentHashMap<Int, HttpURLConnection>()
         val pausedOrStopped = AtomicBoolean(false)
+        @Volatile var lastSyncAtMs: Long = 0L
         var cdnIps: List<String> = emptyList()
         var stagingFile: File? = null
         var stateJournalFile: File? = null
@@ -127,11 +129,12 @@ class DuytaiEngine(
         maxConnections: Int = 128,
         fileName: String? = null,
         headers: Map<String, String> = emptyMap(),
-        startImmediately: Boolean = true
+        startImmediately: Boolean = true,
+        autoMax: Boolean = false
     ): String {
         val cleanUrl = url.trim()
         val id = FormatCatalog.newId()
-        val job = ManagedJob(id, cleanUrl, maxConnections.coerceIn(1, 128), fileName, headers)
+        val job = ManagedJob(id, cleanUrl, maxConnections.coerceIn(1, 128), fileName, headers, autoMax)
         jobs[id] = job
         emitStates()
         if (startImmediately) start(id)
@@ -244,7 +247,10 @@ class DuytaiEngine(
                     closeFileHandles(job)
                     job.stagingFile?.delete()
                     job.stateJournalFile?.delete()
-                    job.stateJournalFile?.let { jf -> File(jf.parentFile, "${jf.name}.tmp").delete() }
+                    job.stateJournalFile?.let { jf ->
+                        File(jf.parentFile, "${jf.name}.tmp").delete()
+                        File(jf.parentFile, "${jf.name}.bak").delete()
+                    }
                 }
             }
         }
@@ -284,7 +290,16 @@ class DuytaiEngine(
             try {
                 withContext(ioDispatcher) {
                     assertSafeRemoteUrl(job.rawUrl)
-                    if (isIpswUrl(job.rawUrl)) {
+                    val cloudResolved = resolveCloudDirectUrl(job.rawUrl)
+                    if (cloudResolved != job.rawUrl) {
+                        job.customHeaders = headersForOrigin(job.rawUrl, cloudResolved, job.customHeaders)
+                        job.resolvedUrl = cloudResolved
+                    }
+                    if (isHlsManifestUrl(job.resolvedUrl)) {
+                        executeHlsDownload(job)
+                        return@withContext
+                    }
+                    if (isIpswUrl(job.resolvedUrl)) {
                         resolveIpswUrl(job)
                     }
                     probeUrl(job)
@@ -305,6 +320,10 @@ class DuytaiEngine(
                 }
 
                 if (job.pausedOrStopped.get()) return@withPermit
+                if (job.status == JobStatus.COMPLETED) {
+                    emitStates()
+                    return@withPermit
+                }
                 job.status = JobStatus.DOWNLOADING
                 emitStates()
 
@@ -320,7 +339,10 @@ class DuytaiEngine(
                     job.publicPath = pubPath
                     job.publicUri = pubUri
                     job.stateJournalFile?.delete()
-                    job.stateJournalFile?.let { jf -> File(jf.parentFile, "${jf.name}.tmp").delete() }
+                    job.stateJournalFile?.let { jf ->
+                        File(jf.parentFile, "${jf.name}.tmp").delete()
+                        File(jf.parentFile, "${jf.name}.bak").delete()
+                    }
                 }
                 job.speedBps = 0L
                 job.status = JobStatus.COMPLETED
@@ -439,6 +461,103 @@ class DuytaiEngine(
         throw IllegalStateException("Quá số lần chuyển hướng tối đa ($maxRedirects)")
     }
 
+    private fun isHlsManifestUrl(url: String): Boolean =
+        Regex("^https?://[^?#]+\\.m3u8(?:$|[?#])", RegexOption.IGNORE_CASE).containsMatchIn(url)
+
+    private fun headersForOrigin(origUrl: String, targetUrl: String, baseHeaders: Map<String, String>): Map<String, String> {
+        val orig = runCatching { URL(origUrl) }.getOrNull() ?: return emptyMap()
+        val tgt = runCatching { URL(targetUrl) }.getOrNull() ?: return emptyMap()
+        val origKey = "${orig.protocol.lowercase()}://${orig.host.lowercase()}:${if (orig.port >= 0) orig.port else orig.defaultPort}"
+        val tgtKey = "${tgt.protocol.lowercase()}://${tgt.host.lowercase()}:${if (tgt.port >= 0) tgt.port else tgt.defaultPort}"
+        if (origKey == tgtKey) return baseHeaders
+        return baseHeaders.filterKeys { k ->
+            val lk = k.lowercase()
+            lk != "cookie" && lk != "authorization" && lk != "proxy-authorization"
+        }
+    }
+
+    private fun executeHlsDownload(job: ManagedJob) {
+        val manifestUrl = job.resolvedUrl
+        val masterHeaders = headersForOrigin(job.rawUrl, manifestUrl, job.customHeaders)
+        val (masterConn, masterFinalUrl) = openConnectionFollowingRedirects(manifestUrl, "GET", masterHeaders, emptyMap(), 15000)
+        val masterText = try {
+            if (masterConn.responseCode !in 200..299) throw IllegalStateException("HTTP ${masterConn.responseCode} khi tải HLS master playlist")
+            masterConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            masterConn.disconnect()
+        }
+
+        var mediaUrl = masterFinalUrl
+        var mediaText = masterText
+        if (masterText.contains("#EXT-X-STREAM-INF")) {
+            val variantUrl = selectBestHlsVariant(masterText, masterFinalUrl)
+            if (variantUrl != null) {
+                val varHeaders = headersForOrigin(job.rawUrl, variantUrl, job.customHeaders)
+                val (varConn, varFinalUrl) = openConnectionFollowingRedirects(variantUrl, "GET", varHeaders, emptyMap(), 15000)
+                mediaUrl = varFinalUrl
+                mediaText = try {
+                    if (varConn.responseCode !in 200..299) throw IllegalStateException("HTTP ${varConn.responseCode} khi tải HLS media playlist")
+                    varConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } finally {
+                    varConn.disconnect()
+                }
+            }
+        }
+        // Fail closed on HLS features not yet implemented in Android engine (prevents silent corrupt output)
+        if (Regex("#EXT-X-KEY:(?!.*METHOD=NONE)", RegexOption.IGNORE_CASE).containsMatchIn(mediaText)) {
+            throw UnsupportedOperationException("Android chưa hỗ trợ luồng HLS mã hóa (#EXT-X-KEY); vui lòng tải bằng Duytai Desktop")
+        }
+        if (mediaText.contains("#EXT-X-BYTERANGE:", ignoreCase = true) || mediaText.contains("#EXT-X-MAP:", ignoreCase = true)) {
+            throw UnsupportedOperationException("Android chưa hỗ trợ luồng HLS byte-range/fMP4 (#EXT-X-BYTERANGE/#EXT-X-MAP); vui lòng tải bằng Duytai Desktop")
+        }
+        val segUrls = parseHlsMediaSegments(mediaText, mediaUrl)
+        if (segUrls.isEmpty()) throw IllegalStateException("Playlist HLS không có phân đoạn hợp lệ")
+        if (job.fileName.endsWith(".m3u8", ignoreCase = true) || job.fileName == "download.bin") {
+            job.fileName = job.fileName.replace(Regex("\\.m3u8$", RegexOption.IGNORE_CASE), "") + ".ts"
+        }
+        job.category = "Video"
+        val catDir = File(stagingRoot, job.category).apply { mkdirs() }
+        val target = resolveUniqueStagingFile(catDir, job.fileName, job.id)
+        job.fileName = target.name
+        job.stagingFile = target
+        job.status = JobStatus.DOWNLOADING
+        emitStates()
+
+        val buf = ByteArray(256 * 1024)
+        var total = 0L
+        target.outputStream().use { out ->
+            for (segUrl in segUrls) {
+                if (job.pausedOrStopped.get()) return
+                assertSafeRemoteUrl(segUrl)
+                val segHeaders = headersForOrigin(job.rawUrl, segUrl, job.customHeaders)
+                val (conn, _) = openConnectionFollowingRedirects(segUrl, "GET", segHeaders, emptyMap(), 15000)
+                try {
+                    if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode} khi tải phân đoạn HLS")
+                    conn.inputStream.use { inp ->
+                        while (!job.pausedOrStopped.get()) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                            job.counters.downloadedBytes.set(total)
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            out.fd.sync()
+        }
+        if (job.pausedOrStopped.get()) return
+        job.totalBytes = total
+        job.sha256 = computeSha256(target)
+        val (pubPath, pubUri) = exportToPublicDownloads(target, job.fileName, job.category)
+        job.publicPath = pubPath
+        job.publicUri = pubUri
+        job.speedBps = 0L
+        job.status = JobStatus.COMPLETED
+    }
+
     private fun isIpswUrl(url: String): Boolean =
         Regex("""^https?://(www\.)?ipsw\.me/download/([^/]+)/([^/?#]+)""", RegexOption.IGNORE_CASE).containsMatchIn(url)
 
@@ -549,7 +668,7 @@ class DuytaiEngine(
             job.totalBytes < 16L * 1024 * 1024 -> min(job.maxConnections, 32)
             else -> job.maxConnections
         }.coerceIn(1, 128)
-        job.effectiveMaxConnections = smartCap
+        job.effectiveMaxConnections = if (job.autoMax) min(4, smartCap) else smartCap
         val extreme = job.maxConnections >= 128 && smartCap >= 64
         val minChunk = if (extreme) 128 * 1024L else 512 * 1024L
         val count = min(smartCap.toLong(), max(1L, job.totalBytes / minChunk)).toInt().coerceAtLeast(1)
@@ -576,6 +695,7 @@ class DuytaiEngine(
         var lastBytes = job.counters.downloadedBytes.get()
         var lastTick = System.currentTimeMillis()
         var lastJournalAt = lastTick
+        var autoState = AutoMaxState()
 
         while (isActive && !job.pausedOrStopped.get()) {
             val now = System.currentTimeMillis()
@@ -641,9 +761,29 @@ class DuytaiEngine(
                 }
             }
 
-            if (now - lastJournalAt > 1500) {
+            if (job.autoMax && job.acceptRanges && now >= job.rateLimitUntil) {
+                val smartCap = when {
+                    job.totalBytes < 2L * 1024 * 1024 -> min(job.maxConnections, 16)
+                    job.totalBytes < 16L * 1024 * 1024 -> min(job.maxConnections, 32)
+                    else -> job.maxConnections
+                }.coerceIn(1, 128)
+                val avgRtt = if (job.edgeLatencyEwma.isNotEmpty()) job.edgeLatencyEwma.values.average().toLong() else 400L
+                val (nextConns, nextState) = stepAutoMax(
+                    currentConns = job.effectiveMaxConnections,
+                    cap = smartCap,
+                    nowMs = now,
+                    bytes = currBytes,
+                    remainingBytes = max(0L, job.totalBytes - currBytes),
+                    rttMs = avgRtt,
+                    state = autoState
+                )
+                job.effectiveMaxConnections = nextConns
+                autoState = nextState
+            }
+
+            if (now - lastJournalAt > 15_000L) {
                 lastJournalAt = now
-                saveStateJournal(job)
+                saveStateJournal(job, forceSync = false)
             }
 
             val allDone = synchronized(job.segments) {
@@ -720,7 +860,7 @@ class DuytaiEngine(
                     return@launch
                 }
                 val input = conn.inputStream
-                val buf = ByteArray(64 * 1024)
+                val buf = ByteArray(256 * 1024)
                 val firstRead = input.read(buf)
                 var losingConn: HttpURLConnection? = null
                 var clampedFirst = 0
@@ -827,7 +967,7 @@ class DuytaiEngine(
             job.edgeLatencyEwma.merge(hostIp, firstByteMs) { old, n -> 0.7 * old + 0.3 * n }
             seg.ip = hostIp
 
-            val buf = ByteArray(128 * 1024)
+            val buf = ByteArray(256 * 1024)
             streamIntoChannel(job, seg, workerGen, conn.inputStream, buf)
 
             if (job.pausedOrStopped.get()) return
@@ -1009,10 +1149,15 @@ class DuytaiEngine(
         }
     }
 
-    private fun saveStateJournal(job: ManagedJob) {
+    private fun saveStateJournal(job: ManagedJob, forceSync: Boolean = true) {
         val jf = job.stateJournalFile ?: return
         if (job.status == JobStatus.COMPLETED || job.status == JobStatus.CANCELED) return
         runCatching {
+            val now = System.currentTimeMillis()
+            if (forceSync || (now - job.lastSyncAtMs) >= 15_000L) {
+                job.channel?.force(false)
+                job.lastSyncAtMs = now
+            }
             val arr = JSONArray()
             synchronized(job.segments) {
                 for (s in job.segments) {
@@ -1040,9 +1185,12 @@ class DuytaiEngine(
                 put("segments", arr)
             }
             val tmp = File(jf.parentFile, "${jf.name}.tmp")
+            val bak = File(jf.parentFile, "${jf.name}.bak")
             tmp.writeText(payload.toString())
+            if (jf.exists()) {
+                runCatching { jf.copyTo(bak, overwrite = true) }
+            }
             if (!tmp.renameTo(jf)) {
-                jf.writeText(payload.toString())
                 tmp.delete()
             }
         }
@@ -1051,13 +1199,18 @@ class DuytaiEngine(
     private fun tryLoadStateJournal(job: ManagedJob): Boolean {
         val jf = job.stateJournalFile ?: return false
         val sf = job.stagingFile ?: return false
-        if (!jf.exists() || !sf.exists()) return false
-        return runCatching {
-            val payload = JSONObject(jf.readText())
-            if (!payload.optBoolean("acceptRanges", true) || !job.acceptRanges) return false
-            if (payload.optLong("totalBytes") != job.totalBytes) return false
-            val savedEtag = payload.optString("etag", "")
-            if (savedEtag.isNotBlank() && job.etag.isNotBlank() && savedEtag != job.etag) return false
+        if (!sf.exists()) return false
+        val bak = File(jf.parentFile, "${jf.name}.bak")
+        val candidates = listOf(jf, bak).filter { it.exists() }
+        for (candidate in candidates) {
+            val loaded = runCatching {
+                val payload = JSONObject(candidate.readText())
+                if (!payload.optBoolean("acceptRanges", true) || !job.acceptRanges) return@runCatching false
+                if (payload.optLong("totalBytes") != job.totalBytes) return@runCatching false
+                val savedEtag = payload.optString("etag", "")
+                if (savedEtag.isNotBlank() && job.etag.isNotBlank() &&
+                    (savedEtag != job.etag || savedEtag.startsWith("W/", true) || job.etag.startsWith("W/", true))
+                ) return@runCatching false
             val arr = payload.getJSONArray("segments")
             synchronized(job.segments) {
                 job.segments.clear()
@@ -1078,6 +1231,9 @@ class DuytaiEngine(
             }
             true
         }.getOrDefault(false)
+            if (loaded) return true
+        }
+        return false
     }
 
     private fun restorePersistedJournals() {
@@ -1134,8 +1290,139 @@ class DuytaiEngine(
         _jobList.value = jobs.values.map { it.snapshot() }
     }
 
+    data class AutoMaxState(
+        val atMs: Long = 0L,
+        val bytes: Long = 0L,
+        val baselineBps: Double = 0.0,
+        val previousConns: Int = 0,
+        val warmupUntilMs: Long = 0L,
+        val holdUntilMs: Long = 0L,
+        val holdDurationMs: Long = 4000L,
+        val plateauCount: Int = 0
+    )
+
     companion object {
-        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 15) Duytai-Engine/7.7"
+        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 15) Duytai-Engine/8.0"
+
+        /** RTT-aware AutoMax ramp with warmup guard and 2-window plateau confirmation. */
+        fun stepAutoMax(
+            currentConns: Int,
+            cap: Int,
+            nowMs: Long,
+            bytes: Long,
+            remainingBytes: Long,
+            rttMs: Long,
+            state: AutoMaxState
+        ): Pair<Int, AutoMaxState> {
+            if (cap < 2 || remainingBytes < 2L * 1024 * 1024) return currentConns.coerceIn(1, max(1, cap)) to state
+            if (state.atMs == 0L) return currentConns to state.copy(atMs = nowMs, bytes = bytes)
+            val dt = nowMs - state.atMs
+            if (dt < 500L) return currentConns to state
+            val rate = (bytes - state.bytes).toDouble() * 1000.0 / dt.toDouble()
+            val updated = state.copy(atMs = nowMs, bytes = bytes)
+            if (rate <= 0.0 || nowMs < updated.holdUntilMs || nowMs < updated.warmupUntilMs) {
+                return currentConns to updated
+            }
+            if (updated.baselineBps > 0.0 && rate <= updated.baselineBps * 1.08) {
+                val pCount = updated.plateauCount + 1
+                if (pCount < 2) return currentConns to updated.copy(plateauCount = pCount)
+                val rollback = updated.previousConns.coerceIn(1, cap)
+                val holdMs = updated.holdDurationMs.coerceIn(4000L, 30_000L)
+                return rollback to updated.copy(
+                    baselineBps = 0.0,
+                    plateauCount = 0,
+                    holdUntilMs = nowMs + holdMs,
+                    holdDurationMs = min(30_000L, holdMs * 2L)
+                )
+            }
+            val count = currentConns.coerceIn(1, cap)
+            if (count >= cap) {
+                return cap to updated.copy(baselineBps = 0.0, plateauCount = 0, holdDurationMs = 4000L)
+            }
+            val strongScaling = updated.baselineBps > 0.0 && rate >= updated.baselineBps * 1.5 && count <= 32
+            val nextRaw = when {
+                strongScaling -> count * 3
+                count < 32 -> count * 2
+                else -> count + (count + 1) / 2
+            }
+            val next = min(cap, nextRaw)
+            val warmupMs = (max(1L, rttMs) * 3L).coerceIn(1000L, 2500L)
+            val nextHoldMs = if (updated.baselineBps > 0.0 && rate > updated.baselineBps * 1.08) 4000L else updated.holdDurationMs
+            return next to updated.copy(
+                baselineBps = rate,
+                previousConns = count,
+                plateauCount = 0,
+                holdDurationMs = nextHoldMs,
+                warmupUntilMs = if (next > count) nowMs + warmupMs else updated.warmupUntilMs
+            )
+        }
+
+        /** Parity with Desktop CloudResolver.resolveSync for direct links across major cloud hosts. */
+        fun resolveCloudDirectUrl(rawUrl: String): String {
+            val u = rawUrl.trim()
+            val gdrive = Regex("drive\\.google\\.com/file/d/([a-zA-Z0-9_-]+)").find(u)
+            if (gdrive != null) {
+                return "https://drive.usercontent.google.com/download?id=${gdrive.groupValues[1]}&export=download&confirm=t"
+            }
+            if (u.contains("dropbox.com/", ignoreCase = true)) {
+                return when {
+                    u.contains("dl=0") -> u.replace("dl=0", "dl=1")
+                    !u.contains("dl=1") && !u.contains("raw=1") -> u + (if (u.contains("?")) "&" else "?") + "dl=1"
+                    else -> u
+                }
+            }
+            if (Regex("^https?://github\\.com/[^/]+/[^/]+/blob/", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                return u.replaceFirst("github.com/", "raw.githubusercontent.com/").replaceFirst("/blob/", "/")
+            }
+            if (Regex("^https?://gitlab\\.com/.+/-/blob/", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                return u.replaceFirst("/-/blob/", "/-/raw/")
+            }
+            if (Regex("^https?://huggingface\\.co/.+/blob/", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+                return u.replaceFirst("/blob/", "/resolve/")
+            }
+            val pixeldrain = Regex("^https?://pixeldrain\\.com/u/([a-zA-Z0-9]+)", RegexOption.IGNORE_CASE).find(u)
+            if (pixeldrain != null) {
+                return "https://pixeldrain.com/api/file/${pixeldrain.groupValues[1]}?download"
+            }
+            if ((u.contains("1drv.ms/", ignoreCase = true) || u.contains("sharepoint.com/", ignoreCase = true)) &&
+                !u.contains("download=1", ignoreCase = true)
+            ) {
+                return u + (if (u.contains("?")) "&" else "?") + "download=1"
+            }
+            return u
+        }
+
+        fun selectBestHlsVariant(masterText: String, baseUrl: String): String? {
+            val lines = masterText.lines()
+            var bestBw = -1L
+            var bestUrl: String? = null
+            for (i in lines.indices) {
+                val line = lines[i].trim()
+                if (!line.startsWith("#EXT-X-STREAM-INF:")) continue
+                val bw = Regex("BANDWIDTH=(\\d+)", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                for (j in i + 1 until lines.size) {
+                    val next = lines[j].trim()
+                    if (next.isEmpty()) continue
+                    if (!next.startsWith("#") && bw >= bestBw) {
+                        bestBw = bw
+                        bestUrl = URL(URL(baseUrl), next).toString()
+                    }
+                    break
+                }
+            }
+            return bestUrl
+        }
+
+        fun parseHlsMediaSegments(mediaText: String, baseUrl: String): List<String> {
+            val out = mutableListOf<String>()
+            val base = URL(baseUrl)
+            for (raw in mediaText.lines()) {
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) continue
+                out.add(URL(base, line).toString())
+            }
+            return out
+        }
 
         private fun guessName(url: String): String {
             return runCatching {

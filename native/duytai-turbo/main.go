@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -28,7 +29,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.9.7"
+	turboAppVersion   = "8.0.0"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -57,6 +58,7 @@ type StartConfig struct {
 	UserAgent           string            `json:"userAgent"`
 	AllowInsecureTLS    bool              `json:"allowInsecureTls"`
 	EnforceSafeURL      bool              `json:"enforceSafeUrl"`
+	ProxyURL            string            `json:"proxyUrl"`
 	KeepStateOnComplete bool              `json:"keepStateOnComplete"`
 	InitialLimitBps     int64             `json:"initialLimitBps"`
 	ReservedPaths       []string          `json:"reservedPaths"`
@@ -117,6 +119,7 @@ type OutEvent struct {
 	TotalBytes           int64            `json:"totalBytes,omitempty"`
 	ProbeTotalBytes      int64            `json:"probeTotalBytes,omitempty"`
 	DownloadedBytes      int64            `json:"downloadedBytes,omitempty"`
+	ContiguousCommitted  int64            `json:"contiguousCommitted,omitempty"`
 	AcceptRanges         bool             `json:"acceptRanges,omitempty"`
 	ETag                 string           `json:"etag,omitempty"`
 	LastModified         string           `json:"lastModified,omitempty"`
@@ -363,6 +366,7 @@ type TurboEngine struct {
 	admittedConns     int
 	targetConns       int
 	connectionBudget  int
+	budgetGen         int
 	connectionReason  string
 	activeWorkers     int
 	activeHedges      int
@@ -449,10 +453,75 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	clients := make([]*http.Client, poolSize)
 	checkRedir := makeRedirectChecker(initOrigin, origHeaders, enforceSafe)
 
+	var proxyFn func(*http.Request) (*url.URL, error)
+	dialFn := dialer.DialContext
+	if rawProxy := strings.TrimSpace(cfg.ProxyURL); rawProxy != "" {
+		if pu, perr := url.Parse(rawProxy); perr == nil && pu.Host != "" {
+			scheme := strings.ToLower(pu.Scheme)
+			proxyCopy := *pu
+			switch scheme {
+			case "http", "https":
+				// Dial the user-configured proxy directly while enforcing SSRF checks on the target URL.
+				dialFn = dialer.baseDialer.DialContext
+				proxyFn = func(req *http.Request) (*url.URL, error) {
+					if req != nil && req.URL != nil {
+						host := strings.Trim(strings.ToLower(req.URL.Hostname()), "[]")
+						port := req.URL.Port()
+						if (host == "127.0.0.1" || host == "localhost" || host == "::1") && port == "17890" {
+							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
+						}
+						if enforceSafe {
+							if !isHostPublic(req.URL.String()) {
+								return nil, fmt.Errorf("SSRF blocked private/local target: %s", req.URL.Hostname())
+							}
+							if _, rerr := dialer.resolveVetted(req.Context(), req.URL.Hostname()); rerr != nil {
+								return nil, rerr
+							}
+						}
+					}
+					return &proxyCopy, nil
+				}
+			case "socks5":
+				dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					targetAddr := addr
+					if h, p, serr := net.SplitHostPort(addr); serr == nil {
+						hl := strings.Trim(strings.ToLower(h), "[]")
+						if (hl == "127.0.0.1" || hl == "localhost" || hl == "::1") && p == "17890" {
+							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
+						}
+						if enforceSafe {
+							ips, rerr := dialer.resolveVetted(ctx, h)
+							if rerr != nil {
+								return nil, rerr
+							}
+							// Pin validated numeric IP to prevent proxy-side DNS rebinding.
+							targetAddr = net.JoinHostPort(ips[0].String(), p)
+						}
+					}
+					return dialer.dialSOCKS5(ctx, &proxyCopy, network, targetAddr)
+				}
+			case "socks5h":
+				// Remote DNS: block local/private IP literals & .local/localhost without forcing local DNS resolution.
+				dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if h, p, serr := net.SplitHostPort(addr); serr == nil {
+						hl := strings.Trim(strings.ToLower(h), "[]")
+						if (hl == "127.0.0.1" || hl == "localhost" || hl == "::1") && p == "17890" {
+							return nil, errors.New("SSRF blocked proxy access to local Duytai daemon")
+						}
+						if enforceSafe && !isHostPublic("http://"+addr) {
+							return nil, fmt.Errorf("SSRF blocked private/local target: %s", h)
+						}
+					}
+					return dialer.dialSOCKS5(ctx, &proxyCopy, network, addr)
+				}
+			}
+		}
+	}
+
 	for i := 0; i < poolSize; i++ {
 		tr := &http.Transport{
-			Proxy:                 nil, // Never silently inherit env proxies that bypass DialContext SSRF guard.
-			DialContext:           dialer.DialContext,
+			Proxy:                 proxyFn, // Explicit opt-in only; never silently inherit env proxies bypassing SSRF guard.
+			DialContext:           dialFn,
 			ForceAttemptHTTP2:     true,
 			DisableCompression:    true, // Critical: preserve raw Content-Length / Range byte offsets.
 			MaxIdleConns:          4,
@@ -952,7 +1021,7 @@ func (e *TurboEngine) tryLoadJournal() bool {
 	if err != nil || st.IsDir() {
 		return false
 	}
-	candidates := []string{e.stateFilePath, e.stateFilePath + ".tmp"}
+	candidates := []string{e.stateFilePath, e.stateFilePath + ".bak", e.stateFilePath + ".tmp"}
 	for _, jp := range candidates {
 		raw, err := os.ReadFile(jp)
 		if err != nil || len(raw) == 0 {
@@ -981,7 +1050,7 @@ func (e *TurboEngine) tryLoadJournal() bool {
 		if e.totalBytes > 0 && jf.TotalBytes != e.totalBytes {
 			return false
 		}
-		if e.etag != "" && jf.ETag != "" && e.etag != jf.ETag {
+		if e.etag != "" && jf.ETag != "" && (e.etag != jf.ETag || strings.HasPrefix(strings.ToUpper(e.etag), "W/") || strings.HasPrefix(strings.ToUpper(jf.ETag), "W/")) {
 			return false
 		}
 		if e.lastModified != "" && jf.LastModified != "" && e.lastModified != jf.LastModified {
@@ -1251,6 +1320,7 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 		return
 	}
 	tmpPath := e.stateFilePath + ".tmp"
+	bakPath := e.stateFilePath + ".bak"
 	tf, err := openFileShared(tmpPath, true, true)
 	if err != nil {
 		return
@@ -1259,11 +1329,48 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 	sErr := tf.Sync()
 	cErr := tf.Close()
 	if wErr == nil && sErr == nil && cErr == nil {
+		// P0-09: Maintain 2-generation .hyper.json.bak before atomic rename over live journal
+		if prevData, rerr := os.ReadFile(e.stateFilePath); rerr == nil && len(prevData) > 0 {
+			_ = os.WriteFile(bakPath, prevData, 0o600)
+		}
 		_ = renameWithRetry(tmpPath, e.stateFilePath)
 		e.lastJournalAt = time.Now()
 	} else {
 		_ = os.Remove(tmpPath)
 	}
+}
+
+// computeContiguousCommittedLocked returns exact contiguous committed prefix [0, cursor) for ProgressiveHasher (G2).
+func (e *TurboEngine) computeContiguousCommittedLocked() int64 {
+	if len(e.segments) == 0 {
+		return 0
+	}
+	type segRange struct {
+		start int64
+		reach int64
+	}
+	ranges := make([]segRange, 0, len(e.segments))
+	for _, s := range e.segments {
+		c := s.committed.Load()
+		if c > s.start {
+			endVal := s.end.Load()
+			if endVal >= s.start && c > endVal+1 {
+				c = endVal + 1
+			}
+			ranges = append(ranges, segRange{start: s.start, reach: c})
+		}
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
+	var cursor int64
+	for _, r := range ranges {
+		if r.start > cursor {
+			break
+		}
+		if r.reach > cursor {
+			cursor = r.reach
+		}
+	}
+	return cursor
 }
 
 func (e *TurboEngine) initFreshSegments(initEnd int64) {
@@ -2314,15 +2421,18 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 }
 
 type autoMaxSample struct {
-	at, bytes, hold int64
-	baseline        float64
-	previous        int
+	at, bytes, hold, warmupUntil, holdMs int64
+	baseline                             float64
+	previous, plateauCount, budgetGen    int
 }
 
-// tuneAutoMaxLocked admits more workers only while useful throughput improves.
+// tuneAutoMaxLocked admits more workers using RTT-aware warmup & 2-window plateau confirmation (G1).
 func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64, limited bool) {
+	if sample.budgetGen != e.budgetGen {
+		*sample = autoMaxSample{budgetGen: e.budgetGen}
+	}
 	if now < maxInt64(e.rateLimitUntilMs, e.originCooldownUntil) {
-		*sample = autoMaxSample{}
+		*sample = autoMaxSample{budgetGen: e.budgetGen}
 		return
 	}
 	cap := minInt(e.targetConns, e.connectionBudget)
@@ -2341,18 +2451,30 @@ func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64,
 	if e.slowWrites.Swap(0) > 0 {
 		e.effectiveConns = maxInt(1, minInt(cap, e.effectiveConns)*3/4)
 		e.connectionReason = "disk-backpressure"
-		sample.baseline, sample.hold = 0, now+3000
+		sample.baseline, sample.plateauCount, sample.hold = 0, 0, now+3000
 		return
 	}
-	if rate <= 0 || now < sample.hold {
+	if rate <= 0 || now < sample.hold || now < sample.warmupUntil {
 		return
 	}
 	if sample.baseline > 0 && rate <= sample.baseline*1.08 {
-		e.effectiveConns = minInt(cap, sample.previous)
+		sample.plateauCount++
+		if sample.plateauCount < 2 {
+			return
+		}
+		e.effectiveConns = minInt(cap, maxInt(1, sample.previous))
 		e.connectionReason = "throughput-plateau"
-		sample.baseline, sample.hold = 0, now+12000
+		sample.baseline, sample.plateauCount = 0, 0
+		holdMs := sample.holdMs
+		if holdMs <= 0 {
+			holdMs = 4000
+		}
+		sample.hold = now + holdMs
+		sample.holdMs = minInt64(30000, holdMs*2)
 		return
 	}
+	sample.plateauCount = 0
+	sample.holdMs = 4000
 	count := minInt(cap, e.effectiveConns)
 	if sample.baseline > 0 && e.activeWorkers >= count && cap == e.targetConns {
 		e.autoVerifiedConnections = count
@@ -2371,10 +2493,28 @@ func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64,
 	if count < 32 {
 		next = count * 2
 	}
-	e.effectiveConns = minInt(cap, next)
+	if strongScaling {
+		next = count * 3
+	}
+	target := minInt(cap, next)
+	if target > count {
+		rtt := int64(400)
+		if e.dialer != nil {
+			if measured := e.dialer.avgLatencyMs(); measured > 0 {
+				rtt = measured
+			}
+		}
+		warmup := rtt * 3
+		if warmup < 1000 {
+			warmup = 1000
+		} else if warmup > 2500 {
+			warmup = 2500
+		}
+		sample.warmupUntil = now + warmup
+	}
+	e.effectiveConns = target
 	e.connectionReason = "measuring"
 	if strongScaling {
-		e.effectiveConns = minInt(cap, count*3)
 		e.connectionReason = "parallel-scaling"
 	}
 }
@@ -2511,6 +2651,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				reason := e.connectionReason
 				congested := e.lastCongestionMs > 0
 				cooldown := e.rateLimitUntilMs
+				contigCommit := e.computeContiguousCommittedLocked()
 				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
 				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
 					e.cond.Broadcast()
@@ -2522,6 +2663,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				e.emitter.EmitProgress(OutEvent{
 					Type:                 "progress",
 					DownloadedBytes:      curBytes,
+					ContiguousCommitted:  contigCommit,
 					TotalBytes:           e.totalBytes,
 					CurrentSpeedBps:      curSpd,
 					PeakSpeedBps:         e.peakSpeedBps.Load(),
@@ -2546,8 +2688,8 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					SegmentsSummarized:   summarized,
 				})
 
-				// Trigger async non-blocking durable journal checkpoint every 4s (16 ticks) so f.Sync never stalls the watchdog.
-				if tickCount%16 == 0 {
+				// G2: Trigger async non-blocking durable journal + FlushFileBuffers checkpoint every 15s (60 ticks at 250ms)
+				if tickCount%60 == 0 {
 					select {
 					case checkpointCh <- struct{}{}:
 					default:
@@ -2976,6 +3118,7 @@ func (e *TurboEngine) Run() int {
 		e.saveJournal(false, true)
 	} else {
 		_ = os.Remove(e.stateFilePath)
+		_ = os.Remove(e.stateFilePath + ".bak")
 		_ = os.Remove(e.stateFilePath + ".tmp")
 	}
 
@@ -3092,7 +3235,10 @@ func main() {
 					case "connections":
 						if cmd.Bps >= 1 && cmd.Bps <= int64(eng.cfg.MaxConnections) {
 							eng.mu.Lock()
-							eng.connectionBudget = int(cmd.Bps)
+							if eng.connectionBudget != int(cmd.Bps) {
+								eng.connectionBudget = int(cmd.Bps)
+								eng.budgetGen++
+							}
 							eng.cond.Broadcast()
 							eng.mu.Unlock()
 						}

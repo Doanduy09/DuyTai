@@ -3,12 +3,15 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +130,7 @@ type safeDialer struct {
 	cache        map[string]dnsCacheEntry
 	seenIPs      map[string]struct{}
 	badUntil     map[string]time.Time
+	ipLatencyMs  map[string]float64
 	ipv6FailedAt time.Time
 	dialSeq      atomic.Uint64
 	baseDialer   *net.Dialer
@@ -138,12 +142,160 @@ func newSafeDialer(enforceSafe bool) *safeDialer {
 		cache:       make(map[string]dnsCacheEntry),
 		seenIPs:     make(map[string]struct{}),
 		badUntil:    make(map[string]time.Time),
+		ipLatencyMs: make(map[string]float64),
 		baseDialer: &net.Dialer{
 			Timeout:   12 * time.Second,
 			KeepAlive: 20 * time.Second,
 			DualStack: true,
 		},
 	}
+}
+
+func (d *safeDialer) avgLatencyMs() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.ipLatencyMs) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, v := range d.ipLatencyMs {
+		sum += v
+	}
+	return int64(sum / float64(len(d.ipLatencyMs)))
+}
+
+// dialSOCKS5 establishes an RFC 1928 SOCKS5 tunnel without external dependencies.
+func (d *safeDialer) dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, addr string) (net.Conn, error) {
+	if !strings.HasPrefix(network, "tcp") {
+		return nil, fmt.Errorf("unsupported SOCKS5 network: %s", network)
+	}
+	proxyAddr := proxyURL.Host
+	if proxyURL.Port() == "" {
+		proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "1080")
+	}
+	conn, err := d.baseDialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("invalid target port: %s", portStr)
+	}
+
+	hasAuth := proxyURL.User != nil && proxyURL.User.Username() != ""
+	greeting := []byte{0x05, 0x01, 0x00}
+	if hasAuth {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var choice [2]byte
+	if _, err := io.ReadFull(conn, choice[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if choice[0] != 0x05 {
+		_ = conn.Close()
+		return nil, errors.New("invalid SOCKS5 greeting response")
+	}
+	if choice[1] == 0x02 {
+		if !hasAuth {
+			_ = conn.Close()
+			return nil, errors.New("SOCKS5 proxy requires authentication")
+		}
+		user := proxyURL.User.Username()
+		pass, _ := proxyURL.User.Password()
+		if len(user) > 255 || len(pass) > 255 {
+			_ = conn.Close()
+			return nil, errors.New("SOCKS5 credentials exceed 255 bytes")
+		}
+		authReq := make([]byte, 0, 3+len(user)+len(pass))
+		authReq = append(authReq, 0x01, byte(len(user)))
+		authReq = append(authReq, user...)
+		authReq = append(authReq, byte(len(pass)))
+		authReq = append(authReq, pass...)
+		if _, err := conn.Write(authReq); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		var authResp [2]byte
+		if _, err := io.ReadFull(conn, authResp[:]); err != nil || authResp[1] != 0x00 {
+			_ = conn.Close()
+			return nil, errors.New("SOCKS5 authentication failed")
+		}
+	} else if choice[1] != 0x00 {
+		_ = conn.Close()
+		return nil, errors.New("SOCKS5 proxy rejected auth methods")
+	}
+
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			req = append(req, 0x01)
+			req = append(req, v4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
+	} else {
+		if len(host) > 255 {
+			_ = conn.Close()
+			return nil, errors.New("SOCKS5 hostname too long")
+		}
+		req = append(req, 0x03, byte(len(host)))
+		req = append(req, host...)
+	}
+	var pbuf [2]byte
+	binary.BigEndian.PutUint16(pbuf[:], uint16(port))
+	req = append(req, pbuf[:]...)
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var rep [4]byte
+	if _, err := io.ReadFull(conn, rep[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if rep[0] != 0x05 || rep[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 connect failed (code %d)", rep[1])
+	}
+	var skipLen int
+	switch rep[3] {
+	case 0x01:
+		skipLen = 4 + 2
+	case 0x04:
+		skipLen = 16 + 2
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(conn, l[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		skipLen = int(l[0]) + 2
+	default:
+		_ = conn.Close()
+		return nil, errors.New("invalid SOCKS5 bind address type")
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(skipLen)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // reportBadIP temporarily quarantines a stalling/failing CDN edge IP so subsequent dials route to healthy edges.
@@ -243,8 +395,10 @@ func (d *safeDialer) DialContext(ctx context.Context, network, addr string) (net
 
 	dialOne := func(c context.Context, ip net.IP) (net.Conn, error) {
 		target := net.JoinHostPort(ip.String(), port)
+		t0 := time.Now()
 		conn, err := d.baseDialer.DialContext(c, network, target)
 		if err == nil {
+			rttMs := float64(time.Since(t0).Microseconds()) / 1000.0
 			if tc, ok := conn.(*net.TCPConn); ok {
 				// CRITICAL: Do NOT call SetReadBuffer on Windows — setting SO_RCVBUF disables
 				// Windows TCP Receive Window Auto-Tuning (up to 16MB RWIN) and caps single-stream speed by ~3x!
@@ -252,9 +406,15 @@ func (d *safeDialer) DialContext(ctx context.Context, network, addr string) (net
 				_ = tc.SetKeepAlive(true)
 				_ = tc.SetKeepAlivePeriod(15 * time.Second)
 			}
+			ipKey := ip.String()
 			d.mu.Lock()
 			if len(d.seenIPs) < 32 {
-				d.seenIPs[ip.String()] = struct{}{}
+				d.seenIPs[ipKey] = struct{}{}
+			}
+			if prev, ok := d.ipLatencyMs[ipKey]; ok {
+				d.ipLatencyMs[ipKey] = prev*0.7 + rttMs*0.3
+			} else if len(d.ipLatencyMs) < 64 {
+				d.ipLatencyMs[ipKey] = rttMs
 			}
 			d.mu.Unlock()
 		} else if !errors.Is(err, context.Canceled) && c.Err() == nil {
@@ -303,21 +463,50 @@ func (d *safeDialer) DialContext(ctx context.Context, network, addr string) (net
 		return dialOne(ctx, ips[0])
 	}
 
-	// Multi-IP Bounded Edge Rotation: fan out parallel workers across ALL vetted CDN edge IPs
-	// instead of hammering ips[0], while preserving Happy Eyeballs 150ms fallback to an alternate IP/family.
+	// Multi-IP EWMA Edge Scoring + 15% Exploration: prefer fastest healthy CDN PoP while still probing alternate edges.
 	seq := d.dialSeq.Add(1) - 1
-	startIdx := int(seq % uint64(len(ips)))
-	primary := ips[startIdx]
+	var primary net.IP
+	if seq%7 == 0 {
+		primary = ips[int(seq%uint64(len(ips)))]
+	} else {
+		d.mu.Lock()
+		bestIdx := int(seq % uint64(len(ips)))
+		bestLat := 1e18
+		hasKnown := false
+		for i, cand := range ips {
+			if lat, ok := d.ipLatencyMs[cand.String()]; ok && lat < bestLat {
+				bestLat = lat
+				bestIdx = i
+				hasKnown = true
+			}
+		}
+		d.mu.Unlock()
+		if hasKnown {
+			primary = ips[bestIdx]
+		} else {
+			primary = ips[int(seq%uint64(len(ips)))]
+		}
+	}
 	var fallback net.IP
-	for off := 1; off < len(ips); off++ {
-		cand := ips[(startIdx+off)%len(ips)]
+	for _, cand := range ips {
+		if cand.Equal(primary) {
+			continue
+		}
 		if (cand.To4() == nil) != (primary.To4() == nil) {
 			fallback = cand
 			break
 		}
 	}
 	if fallback == nil {
-		fallback = ips[(startIdx+1)%len(ips)]
+		for _, cand := range ips {
+			if !cand.Equal(primary) {
+				fallback = cand
+				break
+			}
+		}
+	}
+	if fallback == nil {
+		fallback = primary
 	}
 
 	type dialRes struct {

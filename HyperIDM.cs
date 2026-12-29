@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.7.0")]
-[assembly: AssemblyFileVersion("7.9.7.0")]
-[assembly: AssemblyInformationalVersion("7.9.7")]
+[assembly: AssemblyVersion("8.0.0.0")]
+[assembly: AssemblyFileVersion("8.0.0.0")]
+[assembly: AssemblyInformationalVersion("8.0.0")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -606,6 +606,7 @@ namespace HyperIDM
 
     internal sealed class InterceptItem
     {
+        public string Id;
         public string Url;
         public string FileName;
         public string Referrer;
@@ -1735,7 +1736,11 @@ namespace HyperIDM
                             InterceptItem item = items[i];
                             if (!string.IsNullOrEmpty(item.Url) && CanPromptUrl(item.Url))
                             {
-                                ShowDownloadDialog(item.Url, item.FileName, item.Referrer, item.Headers, string.IsNullOrEmpty(item.Source) ? "Bắt link từ Trình duyệt" : item.Source, item.VideoQuality);
+                                ShowDownloadDialog(item.Url, item.FileName, item.Referrer, item.Headers, string.IsNullOrEmpty(item.Source) ? "Bắt link từ Trình duyệt" : item.Source, item.VideoQuality, item.Id);
+                            }
+                            else if (!string.IsNullOrEmpty(item.Id))
+                            {
+                                AckInterceptAsync(item.Id, "accepted");
                             }
                         }
                     }));
@@ -1781,6 +1786,7 @@ namespace HyperIDM
                     if (string.IsNullOrEmpty(url)) continue;
 
                     InterceptItem item = new InterceptItem();
+                    item.Id = GetDictString(obj, "id");
                     item.Url = url;
                     item.FileName = GetDictString(obj, "fileName");
                     item.Referrer = GetDictString(obj, "referrer");
@@ -1983,7 +1989,29 @@ namespace HyperIDM
             ShowDownloadDialog(url, suggestedFileName, referrer, headers, sourceLabel, null);
         }
 
+        internal void AckInterceptAsync(string interceptId, string action)
+        {
+            if (string.IsNullOrEmpty(interceptId)) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> body = new Dictionary<string, object>();
+                    body["ids"] = new string[] { interceptId };
+                    body["action"] = string.IsNullOrEmpty(action) ? "accepted" : action;
+                    HttpRequest("POST", Program.AppUrl + "/api/intercept-ack", js.Serialize(body), 2500);
+                }
+                catch { }
+            });
+        }
+
         internal void ShowDownloadDialog(string url, string suggestedFileName, string referrer, Dictionary<string, string> headers, string sourceLabel, string preferredQuality)
+        {
+            ShowDownloadDialog(url, suggestedFileName, referrer, headers, sourceLabel, preferredQuality, null);
+        }
+
+        internal void ShowDownloadDialog(string url, string suggestedFileName, string referrer, Dictionary<string, string> headers, string sourceLabel, string preferredQuality, string interceptId)
         {
             string normalized = (url ?? "").Trim();
             if (!string.IsNullOrEmpty(normalized))
@@ -1993,7 +2021,7 @@ namespace HyperIDM
                 recentPromptedUrls[normalized] = DateTime.UtcNow;
             }
 
-            DownloadFileInfoForm form = new DownloadFileInfoForm(this, normalized, suggestedFileName, referrer, headers, sourceLabel, preferredQuality);
+            DownloadFileInfoForm form = new DownloadFileInfoForm(this, normalized, suggestedFileName, referrer, headers, sourceLabel, preferredQuality, interceptId);
             form.FormClosed += delegate
             {
                 if (!string.IsNullOrEmpty(normalized))
@@ -5451,6 +5479,9 @@ namespace HyperIDM
         private readonly TrayAgentContext agent;
         private readonly string referrer;
         private readonly Dictionary<string, string> headers;
+        private readonly string interceptId;
+        private bool interceptAccepted = false;
+        private System.Windows.Forms.Timer interceptLeaseTimer;
 
         private sealed class QualityChoice
         {
@@ -5500,13 +5531,36 @@ namespace HyperIDM
             string initialReferrer,
             Dictionary<string, string> initialHeaders,
             string sourceLabel,
-            string preferredQuality = null)
+            string preferredQuality = null,
+            string initialInterceptId = null)
         {
             agent = ownerAgent;
             referrer = initialReferrer;
             headers = initialHeaders;
+            interceptId = initialInterceptId;
 
             InitializeUi(sourceLabel);
+
+            if (!string.IsNullOrEmpty(interceptId))
+            {
+                interceptLeaseTimer = new System.Windows.Forms.Timer();
+                interceptLeaseTimer.Interval = 8000;
+                interceptLeaseTimer.Tick += delegate { agent.AckInterceptAsync(interceptId, "extend"); };
+                interceptLeaseTimer.Start();
+            }
+            this.FormClosed += delegate
+            {
+                if (interceptLeaseTimer != null)
+                {
+                    interceptLeaseTimer.Stop();
+                    interceptLeaseTimer.Dispose();
+                    interceptLeaseTimer = null;
+                }
+                if (!string.IsNullOrEmpty(interceptId) && !interceptAccepted)
+                {
+                    agent.AckInterceptAsync(interceptId, "dismissed");
+                }
+            };
 
             programmaticUpdate = true;
             txtUrl.Text = initialUrl ?? "";
@@ -6123,6 +6177,7 @@ namespace HyperIDM
                     }
                     payload["maxConnections"] = threads;
                     payload["videoQuality"] = qualityKey;
+                    if (!string.IsNullOrEmpty(interceptId)) payload["interceptId"] = interceptId;
                     if (queueForLater) payload["paused"] = true;
 
                     Dictionary<string, string> mergedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -6183,6 +6238,7 @@ namespace HyperIDM
                         }
 
                         agent.RefreshMainFormNow();
+                        interceptAccepted = true;
                         if (!queueForLater && !string.IsNullOrEmpty(createdJobId) && agent.AutoShowProgress)
                         {
                             agent.OpenProgressForm(createdJobId, createdFileName, url, threads);

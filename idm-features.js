@@ -276,6 +276,9 @@ class ProgressiveHasher {
   }
 
   _completedPrefix() {
+    if (this.job && Number.isFinite(this.job._nativeContiguousCommitted) && this.job._nativeContiguousCommitted > 0) {
+      return this.job._nativeContiguousCommitted;
+    }
     const segs = (this.job.segments || [])
       .filter(s => (s.status === 'completed' || (s.committed && s.committed > s.start)) && s.end >= s.start)
       .sort((a, b) => a.start - b.start);

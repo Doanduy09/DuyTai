@@ -73,5 +73,40 @@ async function refresh() {
     inFlight = false;
   }
 }
+async function refreshDetectedMedia() {
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'get-tab-media' }).catch(() => ({}));
+    const items = (resp && Array.isArray(resp.items)) ? resp.items : [];
+    const wrap = $('mediaWrap');
+    const list = $('mediaList');
+    if (!wrap || !list) return;
+    if (items.length === 0) {
+      wrap.hidden = true;
+      list.innerHTML = '';
+      return;
+    }
+    wrap.hidden = false;
+    list.innerHTML = '';
+    for (const it of items.slice(0, 6)) {
+      const btn = document.createElement('button');
+      btn.style.cssText = 'display:block;width:100%;text-align:left;margin:3px 0;padding:5px 7px;border:1px solid #2a2e3d;border-radius:4px;background:#1a1e2b;color:#e8eaf2;font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+      const mb = it.sizeBytes > 0 ? ` (${(it.sizeBytes / 1048576).toFixed(1)} MB)` : '';
+      btn.textContent = `⬇ [${String(it.type || 'MEDIA').toUpperCase()}] ${it.label || it.url}${mb}`;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang gửi về Duytai...';
+        const r = await chrome.runtime.sendMessage({
+          type: 'download',
+          url: it.url,
+          videoQuality: 'best',
+          source: `Bắt luồng ${String(it.type || 'media').toUpperCase()} từ Popup`
+        }).catch(() => ({ ok: false }));
+        btn.textContent = r && r.ok ? '✅ Đã gửi về Duytai!' : '❌ Không gửi được';
+      };
+      list.appendChild(btn);
+    }
+  } catch (_) {}
+}
 refresh();
+refreshDetectedMedia();
 setInterval(refresh, 1000);

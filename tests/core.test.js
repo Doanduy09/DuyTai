@@ -1313,8 +1313,15 @@ test('Auto Max raises measured throughput, backs off on a plateau and preserves 
   job.downloadedBytes += 1024 * 1024;
   job._tuneAutoMax(2000);
   assert.equal(job.effectiveMaxConnections, 8);
-  job.downloadedBytes += 1024 * 1024;
-  job._tuneAutoMax(3000);
+  // G1: RTT-aware warmup holds 8 during 1200ms ramp, then 2 consecutive flat windows confirm plateau
+  job.downloadedBytes += 600 * 1024;
+  job._tuneAutoMax(2600);
+  assert.equal(job.effectiveMaxConnections, 8);
+  job.downloadedBytes += 700 * 1024;
+  job._tuneAutoMax(3300);
+  assert.equal(job.effectiveMaxConnections, 8);
+  job.downloadedBytes += 700 * 1024;
+  job._tuneAutoMax(4000);
   assert.equal(job.effectiveMaxConnections, 4);
   assert.equal(job.connectionReason, 'throughput-plateau');
   job.setConnectionBudget(2);

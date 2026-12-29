@@ -28,6 +28,7 @@ const HISTORY_FILE = process.env.HYPER_IDM_HISTORY_FILE || path.join(DATA_DIR, '
 const LEGACY_HISTORY_FILE = path.join(__dirname, 'jobs-history.json');
 const ORIGIN_PROFILES_FILE = path.join(DATA_DIR, 'auto-max-origins.json');
 const SCHEDULER_FILE = path.join(DATA_DIR, 'scheduler-config.json');
+const INTERCEPT_QUEUE_FILE = path.join(DATA_DIR, 'intercept-leases.json');
 const TOKEN_FILE = process.env.DUYTAI_TOKEN_FILE || path.join(DATA_DIR, 'auth.token');
 const ERROR_LOG_FILE = path.join(DATA_DIR, 'server-error.log');
 const AUTH_TOKEN = (process.env.DUYTAI_API_TOKEN && process.env.DUYTAI_API_TOKEN.trim()) || crypto.randomBytes(32).toString('hex');
@@ -121,23 +122,153 @@ function distributeConnectionBudgets() {
     if (!origin) continue;
     let group = origins.get(origin);
     if (!group) {
-      group = { automatic: [], manual: 0 };
+      group = { automatic: [], manualJobs: [], manual: 0 };
       origins.set(origin, group);
     }
     if (job.autoMax) group.automatic.push(job);
-    else group.manual += job.maxConnections;
+    else {
+      group.manualJobs.push(job);
+      group.manual += job.maxConnections;
+    }
   }
-  for (const { automatic, manual } of origins.values()) {
+  const MAX_PER_ORIGIN = 128;
+  for (const { automatic, manualJobs, manual } of origins.values()) {
+    const reserveForAuto = Math.min(automatic.length, MAX_PER_ORIGIN);
+    const maxManualTotal = Math.max(0, MAX_PER_ORIGIN - reserveForAuto);
+    let effectiveManual = 0;
+    if (manualJobs.length > 0) {
+      if (manual > maxManualTotal && maxManualTotal > 0) {
+        const scale = maxManualTotal / manual;
+        let used = 0;
+        manualJobs.forEach((job, idx) => {
+          const remainingJobs = manualJobs.length - idx - 1;
+          const cap = idx === manualJobs.length - 1
+            ? Math.max(1, maxManualTotal - used)
+            : Math.max(1, Math.min(job.maxConnections, Math.floor(job.maxConnections * scale), maxManualTotal - used - remainingJobs));
+          job.setConnectionBudget(cap);
+          used += cap;
+        });
+        effectiveManual = used;
+      } else if (manual > maxManualTotal && maxManualTotal === 0) {
+        // Reserve minimum 1 slot per manual job without exceeding MAX_PER_ORIGIN overall when possible
+        manualJobs.forEach((job) => { job.setConnectionBudget(1); effectiveManual += 1; });
+      } else {
+        manualJobs.forEach((job) => { job.setConnectionBudget(job.maxConnections); });
+        effectiveManual = manual;
+      }
+    }
     if (!automatic.length) continue;
-    const caps = allocateConnections(automatic, 128 - manual);
-    automatic.forEach((job, index) => job.setConnectionBudget(caps[index]));
+    const autoSlots = Math.max(0, MAX_PER_ORIGIN - effectiveManual);
+    const caps = allocateConnections(automatic, autoSlots);
+    let allocated = 0;
+    automatic.forEach((job, index) => {
+      const cap = allocated < MAX_PER_ORIGIN - effectiveManual
+        ? Math.max(1, Math.min(caps[index], MAX_PER_ORIGIN - effectiveManual - allocated))
+        : 1;
+      allocated += cap;
+      job.setConnectionBudget(cap);
+    });
   }
 }
 
 setInterval(distributeConnectionBudgets, 1000).unref();
 const sseClients = new Set();
 const interceptQueue = [];
+const INTERCEPT_LEASE_MS = 15000;
+const INTERCEPT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const recentInterceptedUrls = new Map();
+
+function loadInterceptQueue() {
+  try {
+    if (!fs.existsSync(INTERCEPT_QUEUE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(INTERCEPT_QUEUE_FILE, 'utf8'));
+    if (!Array.isArray(raw)) return;
+    const now = Date.now();
+    interceptQueue.length = 0;
+    for (const item of raw) {
+      if (!item || !item.id || !item.url) continue;
+      if (now - (Number(item.timestamp) || 0) > INTERCEPT_MAX_AGE_MS) continue;
+      interceptQueue.push({ ...item, state: 'pending', leaseUntil: 0 });
+    }
+  } catch {}
+}
+
+function saveInterceptQueue() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${INTERCEPT_QUEUE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(interceptQueue, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, INTERCEPT_QUEUE_FILE);
+}
+
+function acknowledgeInterceptIds(ids, action = 'accepted') {
+  if (!Array.isArray(ids) || ids.length === 0) return 0;
+  const target = new Set(ids.map(x => String(x || '').trim()).filter(Boolean));
+  if (target.size === 0) return 0;
+  let changed = 0;
+  if (action === 'release') {
+    for (const item of interceptQueue) {
+      if (target.has(item.id)) {
+        item.state = 'pending';
+        item.leaseUntil = 0;
+        changed++;
+      }
+    }
+  } else if (action === 'extend') {
+    const until = Date.now() + INTERCEPT_LEASE_MS;
+    for (const item of interceptQueue) {
+      if (target.has(item.id)) {
+        item.state = 'leased';
+        item.leaseUntil = until;
+        changed++;
+      }
+    }
+  } else {
+    for (let i = interceptQueue.length - 1; i >= 0; i--) {
+      if (target.has(interceptQueue[i].id)) {
+        interceptQueue.splice(i, 1);
+        changed++;
+      }
+    }
+  }
+  if (changed > 0) saveInterceptQueue();
+  return changed;
+}
+
+function maskProxyUrl(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      u.username = u.username ? '***' : '';
+      u.password = u.password ? '***' : '';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+function normalizeProxyUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  let u;
+  try { u = new URL(s); } catch { throw new Error('URL proxy không hợp lệ'); }
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) {
+    throw new Error('Proxy chỉ hỗ trợ giao thức http://, https://, socks5:// hoặc socks5h://');
+  }
+  if (!u.hostname) throw new Error('Proxy thiếu địa chỉ máy chủ');
+  return u.toString();
+}
+
+function getEffectiveProxyUrl() {
+  if (schedulerConfig.proxyMode === 'manual' && schedulerConfig.proxyUrl) {
+    return schedulerConfig.proxyUrl;
+  }
+  if (schedulerConfig.proxyMode === 'system') {
+    return process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || '';
+  }
+  return '';
+}
 const speedLimiter = new idmFeatures.SpeedLimiter(() => jobs.values());
 const BACKGROUND_LIMIT_BPS = 1024 * 1024;
 let configuredGlobalLimitBps = 0;
@@ -253,7 +384,8 @@ function createAndRegisterJob(opts, startImmediately = true) {
     headersOrigin: safeUrlOrigin(targetUrl),
     videoQuality: opts.videoQuality || 'best',
     allowInsecureTls: Boolean(opts.allowInsecureTls),
-    enforceSafeUrl: opts.enforceSafeUrl === true
+    enforceSafeUrl: opts.enforceSafeUrl === true,
+    proxyUrl: opts.proxyUrl !== undefined ? String(opts.proxyUrl || '') : getEffectiveProxyUrl()
   });
 
   job.priority = opts.priority === 'high' && job.autoMax ? 'high' : 'normal';
@@ -387,6 +519,8 @@ const schedulerConfig = {
   stopAtTime: '',
   onCompleteAction: 'none',
   autoAntivirusScan: true,
+  proxyMode: 'none',
+  proxyUrl: '',
   lastRetryTick: 0
 };
 
@@ -407,6 +541,10 @@ function loadSchedulerConfig() {
         if (typeof raw.stopAtTime === 'string') schedulerConfig.stopAtTime = raw.stopAtTime.trim();
         if (typeof raw.onCompleteAction === 'string') schedulerConfig.onCompleteAction = raw.onCompleteAction.trim();
         if (raw.autoAntivirusScan !== undefined) schedulerConfig.autoAntivirusScan = Boolean(raw.autoAntivirusScan);
+        if (['none', 'system', 'manual'].includes(raw.proxyMode)) schedulerConfig.proxyMode = raw.proxyMode;
+        if (typeof raw.proxyUrl === 'string' && raw.proxyUrl.trim()) {
+          try { schedulerConfig.proxyUrl = normalizeProxyUrl(raw.proxyUrl); } catch { schedulerConfig.proxyUrl = ''; }
+        }
       }
     }
   } catch {}
@@ -452,6 +590,7 @@ async function loadHistory() {
     await fsp.mkdir(DATA_DIR, { recursive: true });
     loadDeletedItemsRegistry();
     loadSchedulerConfig();
+    loadInterceptQueue();
     const legacyMacHistory = path.join(DATA_DIR, 'history.json');
     const historySource = fs.existsSync(HISTORY_FILE)
       ? HISTORY_FILE
@@ -1137,6 +1276,7 @@ const server = http.createServer(async (req, res) => {
           if (previous.status !== 'completed' || !previous.filePath || previous.idmChecksum?.actual?.toLowerCase() !== expectedSha256) continue;
           const hashes = await idmFeatures.hashFile(previous.filePath, ['sha256']).catch(() => null);
           if (hashes?.sha256 === expectedSha256) {
+            if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
             return sendJson(res, 200, { ...previous.toJSON(), deduplicated: true, reusedBySha256: true }, req);
           }
         }
@@ -1146,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.forceNew && !body.expectedHash) {
         for (const existingJob of jobs.values()) {
           if (existingJob.url === rawUrl && existingJob.status === 'completed' && existingJob.filePath && fs.existsSync(existingJob.filePath)) {
+            if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
             return sendJson(res, 200, { ...existingJob.toJSON(), deduplicated: true }, req);
           }
         }
@@ -1155,6 +1296,7 @@ const server = http.createServer(async (req, res) => {
       const expanded = idmFeatures.expandBatchPattern(rawUrl);
       if (expanded.length > 1) {
         const created = batchQueue.add(expanded, body);
+        if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
         return sendJson(res, 201, { batchCount: created.length, jobs: created.map(j => j.toJSON()) }, req);
       }
 
@@ -1167,11 +1309,15 @@ const server = http.createServer(async (req, res) => {
             const fileOpts = { ...body, url: item.url, fileName: item.fileName };
             createdJobs.push(createAndRegisterJob(fileOpts, !body.paused));
           }
+          if (body.interceptId) acknowledgeInterceptIds([body.interceptId], 'accepted');
           return sendJson(res, 201, { batchCount: createdJobs.length, gdriveFolder: true, jobs: createdJobs.map(j => j.toJSON()) }, req);
         }
       }
       const startNow = !body.paused;
       const job = createAndRegisterJob(body, startNow);
+      if (body.interceptId) {
+        acknowledgeInterceptIds([body.interceptId], 'accepted');
+      }
       if (!startNow) {
         job.status = 'paused';
       }
@@ -1311,9 +1457,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Built-in Scheduler & Synchronization Queue Endpoint
+  // Built-in Scheduler, Proxy & Synchronization Queue Endpoint
   if (pathname === '/api/scheduler' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, scheduler: schedulerConfig }, req);
+    return sendJson(res, 200, {
+      ok: true,
+      scheduler: {
+        ...schedulerConfig,
+        proxyUrl: maskProxyUrl(schedulerConfig.proxyUrl)
+      }
+    }, req);
   }
   if (pathname === '/api/scheduler' && req.method === 'POST') {
     try {
@@ -1330,8 +1482,20 @@ const server = http.createServer(async (req, res) => {
       if (body.stopAtTime !== undefined) schedulerConfig.stopAtTime = String(body.stopAtTime || '').trim();
       if (body.onCompleteAction !== undefined) schedulerConfig.onCompleteAction = String(body.onCompleteAction || 'none');
       if (body.autoAntivirusScan !== undefined) schedulerConfig.autoAntivirusScan = Boolean(body.autoAntivirusScan);
+      if (body.proxyMode !== undefined && ['none', 'system', 'manual'].includes(body.proxyMode)) {
+        schedulerConfig.proxyMode = body.proxyMode;
+      }
+      if (body.proxyUrl !== undefined) {
+        schedulerConfig.proxyUrl = body.proxyUrl ? normalizeProxyUrl(body.proxyUrl) : '';
+      }
       await saveSchedulerConfig();
-      return sendJson(res, 200, { ok: true, scheduler: schedulerConfig }, req);
+      return sendJson(res, 200, {
+        ok: true,
+        scheduler: {
+          ...schedulerConfig,
+          proxyUrl: maskProxyUrl(schedulerConfig.proxyUrl)
+        }
+      }, req);
     } catch (e) {
       return sendJson(res, 400, { error: e.message }, req);
     }
@@ -1474,7 +1638,7 @@ const server = http.createServer(async (req, res) => {
         targetCleanUrl
       );
       const item = {
-        id: 'int-' + now + '-' + Math.random().toString(36).slice(2, 6),
+        id: 'int-' + crypto.randomUUID(),
         url: targetCleanUrl,
         fileName: cleanFn,
         referrer: body.referrer || '',
@@ -1484,24 +1648,61 @@ const server = http.createServer(async (req, res) => {
         videoQuality: body.videoQuality ? String(body.videoQuality).trim() : '',
         category: cat,
         saveDir: path.join(DEFAULT_SAVE_DIR, cat),
-        timestamp: now
+        timestamp: now,
+        state: 'pending',
+        leaseUntil: 0
       };
       interceptQueue.push(item);
       if (interceptQueue.length > 100) interceptQueue.splice(0, interceptQueue.length - 100);
+      try {
+        saveInterceptQueue();
+      } catch (persistErr) {
+        const idx = interceptQueue.findIndex(x => x.id === item.id);
+        if (idx >= 0) interceptQueue.splice(idx, 1);
+        return sendJson(res, 500, { error: 'Không lưu được hàng đợi bắt link: ' + persistErr.message }, req);
+      }
       for (const client of sseClients) {
         try {
           client.write(`data: ${JSON.stringify({ type: 'intercept', item })}\n\n`);
         } catch {}
       }
-      return sendJson(res, 201, { ok: true, item }, req);
+      return sendJson(res, 201, { ok: true, id: item.id, queued: true, item }, req);
     } catch (e) {
       return sendJson(res, 500, { error: e.message }, req);
     }
   }
 
   if (pathname === '/api/intercept-queue' && req.method === 'GET') {
-    const items = interceptQueue.splice(0, interceptQueue.length);
-    return sendJson(res, 200, { items }, req);
+    const now = Date.now();
+    // Expire entries older than 24h
+    for (let i = interceptQueue.length - 1; i >= 0; i--) {
+      if (now - (Number(interceptQueue[i].timestamp) || 0) > INTERCEPT_MAX_AGE_MS) {
+        interceptQueue.splice(i, 1);
+      }
+    }
+    const items = [];
+    for (const item of interceptQueue) {
+      const leaseExpired = item.state !== 'leased' || (Number(item.leaseUntil) || 0) <= now;
+      if (leaseExpired) {
+        item.state = 'leased';
+        item.leaseUntil = now + INTERCEPT_LEASE_MS;
+        items.push({ ...item });
+      }
+    }
+    if (items.length > 0) saveInterceptQueue();
+    return sendJson(res, 200, { items, leaseMs: INTERCEPT_LEASE_MS }, req);
+  }
+
+  if (pathname === '/api/intercept-ack' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
+      const action = ['accepted', 'dismissed', 'release', 'extend'].includes(body.action) ? body.action : 'accepted';
+      const updated = acknowledgeInterceptIds(ids, action);
+      return sendJson(res, 200, { ok: true, updated, action, remaining: interceptQueue.length }, req);
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message }, req);
+    }
   }
 
   // Graceful shutdown endpoint for Desktop tray wrappers
@@ -2110,6 +2311,7 @@ async function gracefulShutdown() {
     const profilesTmp = ORIGIN_PROFILES_FILE + '.tmp';
     fs.writeFileSync(profilesTmp, JSON.stringify(originProfiles.snapshot()), 'utf8');
     fs.renameSync(profilesTmp, ORIGIN_PROFILES_FILE);
+    try { saveInterceptQueue(); } catch {}
     if (fs.existsSync(TOKEN_FILE)) {
       const curTok = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
       if (curTok === AUTH_TOKEN) fs.unlinkSync(TOKEN_FILE);

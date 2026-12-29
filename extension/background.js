@@ -370,6 +370,123 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 const recentHandoffs = new Map();
 const bypassFallbackUrls = new Map();
+const recentNonGetRequests = new Map(); // P1-13: protect POST/PUT/non-GET downloads from destructive cancel
+const tabMediaRegistry = new Map(); // P0-08: cross-frame webRequest media candidates by tabId
+const MAX_MEDIA_PER_TAB = 20;
+const MEDIA_SEGMENT_EXCLUDE_RE = /(?:\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])|[?&](?:bytestart|sq)=)/i;
+const STREAM_MANIFEST_URL_RE = /\.(?:m3u8|mpd)(?:$|[?#])/i;
+const STREAM_MANIFEST_MIME_RE = /^(?:application\/(?:vnd\.apple\.mpegurl|x-mpegurl|dash\+xml)|audio\/(?:x-)?mpegurl)/i;
+const DIRECT_MEDIA_MIME_RE = /^(?:video|audio)\//i;
+const MIN_DIRECT_MEDIA_BYTES = 1024 * 1024;
+
+function recordTabMedia(tabId, entry) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !entry || !entry.url) return;
+  let list = tabMediaRegistry.get(tabId);
+  if (!list) {
+    list = [];
+    tabMediaRegistry.set(tabId, list);
+  }
+  const existing = list.find(it => it.url === entry.url);
+  if (existing) {
+    if (entry.sizeBytes > (existing.sizeBytes || 0)) existing.sizeBytes = entry.sizeBytes;
+    if (entry.label && !existing.label) existing.label = entry.label;
+    return;
+  }
+  list.unshift(entry);
+  if (list.length > MAX_MEDIA_PER_TAB) list.length = MAX_MEDIA_PER_TAB;
+  try {
+    if (chrome.action && chrome.action.setBadgeText) {
+      chrome.action.setBadgeText({ tabId, text: String(list.length) }, safeErr);
+      chrome.action.setBadgeBackgroundColor({ tabId, color: '#0284c7' }, safeErr);
+    }
+  } catch (_) {}
+}
+
+function clearTabMedia(tabId) {
+  if (!tabMediaRegistry.has(tabId)) return;
+  tabMediaRegistry.delete(tabId);
+  try {
+    if (chrome.action && chrome.action.setBadgeText) {
+      chrome.action.setBadgeText({ tabId, text: '' }, safeErr);
+    }
+  } catch (_) {}
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener(tabId => clearTabMedia(tabId));
+}
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === 'loading' && changeInfo.url) clearTabMedia(tabId);
+  });
+}
+
+if (chrome.webRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(details => {
+    if (!details || !details.url) return;
+    if (details.method && details.method.toUpperCase() !== 'GET' && details.method.toUpperCase() !== 'HEAD') {
+      const now = pruneMap(recentNonGetRequests, 60000);
+      recentNonGetRequests.set(`${details.tabId}|${details.url}`, now);
+      recentNonGetRequests.set(details.url, now);
+      while (recentNonGetRequests.size > 500) {
+        const firstKey = recentNonGetRequests.keys().next().value;
+        if (!firstKey) break;
+        recentNonGetRequests.delete(firstKey);
+      }
+    }
+  }, { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'xmlhttprequest', 'other'] });
+
+  chrome.webRequest.onHeadersReceived.addListener(details => {
+    if (!details || !isValidExternalHttpUrl(details.url) || details.tabId < 0) return;
+    if (details.statusCode < 200 || details.statusCode >= 300) return;
+    const url = details.url;
+    if (MEDIA_SEGMENT_EXCLUDE_RE.test(url)) return;
+    const hdrs = details.responseHeaders || [];
+    let mime = '';
+    let contentLen = 0;
+    for (const h of hdrs) {
+      const n = String(h.name || '').toLowerCase();
+      if (n === 'content-type') mime = String(h.value || '').split(';')[0].trim().toLowerCase();
+      else if (n === 'content-length') contentLen = parseInt(h.value, 10) || 0;
+    }
+    const isManifestMime = STREAM_MANIFEST_MIME_RE.test(mime);
+    const isManifestUrl = STREAM_MANIFEST_URL_RE.test(url);
+    const isDirectMedia = DIRECT_MEDIA_MIME_RE.test(mime) && contentLen >= MIN_DIRECT_MEDIA_BYTES;
+    if (!isManifestMime && !isManifestUrl && !isDirectMedia) return;
+
+    const kind = (mime.includes('dash') || /\.mpd(?:$|[?#])/i.test(url))
+      ? 'dash'
+      : ((isManifestMime || /\.m3u8(?:$|[?#])/i.test(url)) ? 'hls' : 'direct');
+    let label = kind.toUpperCase();
+    try {
+      const base = new URL(url).pathname.split('/').pop() || '';
+      const resM = /(\d{3,4}p|\d+k)/i.exec(base);
+      if (resM) label = `${kind.toUpperCase()} ${resM[1]}`;
+      else if (base && base.length <= 42) label = base;
+    } catch (_) {}
+    recordTabMedia(details.tabId, {
+      url,
+      type: kind,
+      mime: mime || (kind === 'hls' ? 'application/vnd.apple.mpegurl' : kind === 'dash' ? 'application/dash+xml' : 'video/mp4'),
+      sizeBytes: contentLen,
+      frameId: details.frameId || 0,
+      label,
+      detectedAt: Date.now()
+    });
+  }, { urls: ['<all_urls>'] }, ['responseHeaders']);
+}
+
+function isNonGetDownload(item) {
+  pruneMap(recentNonGetRequests, 60000);
+  const urls = [item.url, item.finalUrl].filter(Boolean);
+  for (const u of urls) {
+    if (recentNonGetRequests.has(u)) return true;
+    for (const key of recentNonGetRequests.keys()) {
+      if (key.endsWith(`|${u}`)) return true;
+    }
+  }
+  return false;
+}
 
 function pruneMap(map, ttlMs) {
   const now = Date.now();
@@ -427,6 +544,8 @@ chrome.downloads.onCreated.addListener(async item => {
   if (consumeBypassFallback(url) || (origUrl && origUrl !== url && consumeBypassFallback(origUrl))) return;
   const isHtmlOnly = item.mime && /^(text\/html|application\/xhtml\+xml)$/i.test(item.mime) && !EXT_RE.test(url) && !EXT_RE.test(item.filename || '');
   if (isHtmlOnly) return;
+  // P1-13: Never cancel non-replayable POST/PUT downloads
+  if (isNonGetDownload(item)) return;
 
   // Pause socket Chrome ngay lập tức để không tải song song tốn băng thông
   try { chrome.downloads.pause(item.id, safeErr); } catch (_) {}
@@ -468,6 +587,19 @@ chrome.downloads.onCreated.addListener(async item => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === 'get-tab-media') {
+    const resolveTabId = async () => {
+      if (Number.isInteger(msg.tabId) && msg.tabId >= 0) return msg.tabId;
+      if (sender && sender.tab && Number.isInteger(sender.tab.id)) return sender.tab.id;
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+      return tabs && tabs[0] ? tabs[0].id : -1;
+    };
+    resolveTabId().then(tid => {
+      const items = tid >= 0 ? (tabMediaRegistry.get(tid) || []) : [];
+      sendResponse({ ok: true, tabId: tid, items });
+    }).catch(() => sendResponse({ ok: false, items: [] }));
+    return true;
+  }
   if (msg && msg.type === 'get-token') {
     const extPrefix = chrome.runtime.getURL('');
     const isExtensionPage = Boolean(

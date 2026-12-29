@@ -2,6 +2,7 @@
   if (window.__duytaiHooked) return;
   window.__duytaiHooked = true;
 
+  // Unified format regex (synced with extension/background.js — P2-05)
   const EXT_RE = /\.(3gp|3g2|7z|aac|ace|aif|aiff|alac|apk|apks|xapk|aab|ipa|arj|asf|avi|bin|bz2|tbz2|cab|crx|xpi|dat|db|sqlite|deb|dmg|doc|docx|dwg|dxf|epub|mobi|azw3|esd|wim|swm|exe|f4v|ffu|flac|flv|fw|gz|gzip|tgz|hex|uf2|img|ipsw|iso|jar|war|lzh|lha|lz|lzma|tlz|m2ts|mts|m3u8|mpd|m4a|m4b|m4p|m4r|m4v|mkv|mov|mp2|mp3|mp4|mpa|mpe|mpeg|mpg|msi|msix|msixbundle|appx|msu|nupkg|whl|odt|ods|odp|oga|ogg|ogv|opus|ota|ova|ovf|pak|par2|pdf|pkg|plj|pps|ppsx|ppt|pptx|psd|qcow2|qt|r\d{2,3}|ra|ram|rar|rm|rmvb|rom|rpm|appimage|rtf|s7z|sea|sit|sitx|tar|tif|tiff|torrent|tsv|vhd|vhdx|vmdk|vdi|vob|wav|webm|wma|wmv|xls|xlsx|xps|xz|txz|z|zip|zst)$/i;
   const DIRECT_DOWNLOAD_RE = /^https?:\/\/(?:(?:www\.)?ipsw\.me\/download\/|updates\.cdn-apple\.com\/|appldnld\.apple\.com\/|github\.com\/[^/]+\/[^/]+\/releases\/download\/|objects\.githubusercontent\.com\/|huggingface\.co\/.+\/resolve\/|drive\.usercontent\.google\.com\/download|drive\.google\.com\/uc\?|dropbox\.com\/(?:s|scl\/fi)\/.+[?&](?:dl=1|raw=1)|archive\.org\/download\/|mediafire\.com\/file\/|sourceforge\.net\/projects\/.+\/download|download\.microsoft\.com\/)/i;
   const CODE_VIEW_RE = /^https?:\/\/(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)\/[^/]+\/[^/]+\/(?:blob|tree|commits?|pull|issues|src)\//i;
@@ -161,13 +162,33 @@
     }
   }
 
+  let sniffedMediaItems = [];
+  let lastMediaQueryAt = 0;
+
+  function pollSniffedTabMedia() {
+    const now = Date.now();
+    if (now - lastMediaQueryAt < 2000) return;
+    lastMediaQueryAt = now;
+    try {
+      chrome.runtime.sendMessage({ type: 'get-tab-media' }, (res) => {
+        const _ = chrome.runtime.lastError;
+        if (res && res.ok && Array.isArray(res.items)) {
+          sniffedMediaItems = res.items;
+        }
+      });
+    } catch (_) {}
+  }
+
   function detectLiveMediaStreamUrl() {
+    if (sniffedMediaItems.length > 0 && sniffedMediaItems[0].url) {
+      return sniffedMediaItems[0].url;
+    }
     try {
       const entries = performance.getEntriesByType('resource');
       for (let i = entries.length - 1; i >= 0; i--) {
         const u = entries[i] && entries[i].name;
         if (!u || !/^https?:\/\//i.test(u)) continue;
-        if (/\.m3u8(?:$|[?#])/i.test(u) || /\.(?:mp4|m4v|webm|mkv)(?:$|[?#])/i.test(u)) {
+        if (/\.(?:m3u8|mpd)(?:$|[?#])/i.test(u) || /\.(?:mp4|m4v|webm|mkv)(?:$|[?#])/i.test(u)) {
           return u;
         }
       }
@@ -176,6 +197,7 @@
   }
 
   const detectDownloadablePage = () => {
+    pollSniffedTabMedia();
     const { hostname, pathname } = location;
     // Facebook / Messenger: NEVER show on news feed, home or chat dock; ONLY on dedicated video/watch/reel pages
     if (/(?:^|\.)facebook\.com$/.test(hostname) || /(?:^|\.)messenger\.com$/.test(hostname)) {
@@ -183,6 +205,7 @@
     }
     if (/(?:^|\.)youtube\.com$/.test(hostname)) return pathname === '/watch' || pathname.startsWith('/shorts/') || pathname.startsWith('/live/');
     if (DOWNLOAD_PAGE_HOST_RE.test(hostname)) return true;
+    if (sniffedMediaItems.length > 0) return true;
     const v = document.querySelector('video[src], video source[src], audio[src], audio source[src]');
     if (v) return true;
     if (document.querySelector('video') && detectLiveMediaStreamUrl()) return true;
@@ -330,9 +353,11 @@
     btn.style.cssText = 'cursor:pointer;padding:6px 2px;display:inline-flex;align-items:center;';
 
     // Secondary Audio-only button for video platforms
-    const isVideoSite = PLATFORM_VIDEO_HOST_RE.test(location.hostname) || !!document.querySelector('video');
+    const isVideoSite = PLATFORM_VIDEO_HOST_RE.test(location.hostname) || !!document.querySelector('video') || sniffedMediaItems.length > 0;
     let audioBtn = null;
+    let pickerBtn = null;
     let divider = null;
+    let pickerMenu = null;
     if (isVideoSite) {
       divider = document.createElement('span');
       divider.textContent = '|';
@@ -344,6 +369,20 @@
       audioBtn.style.cssText = 'cursor:pointer;padding:6px 2px;opacity:0.92;display:inline-flex;align-items:center;font-size:12px;';
       audioBtn.onmouseenter = () => (audioBtn.style.opacity = '1');
       audioBtn.onmouseleave = () => (audioBtn.style.opacity = '0.92');
+
+      pickerBtn = document.createElement('span');
+      pickerBtn.textContent = '▾';
+      pickerBtn.title = 'Chọn chất lượng / luồng HLS/DASH phát hiện được';
+      pickerBtn.style.cssText = 'cursor:pointer;padding:6px 4px;margin-left:4px;opacity:0.9;font-size:12px;';
+
+      pickerMenu = document.createElement('div');
+      pickerMenu.style.cssText = [
+        'display:none', 'position:absolute', 'top:calc(100% + 6px)', 'right:0',
+        'min-width:220px', 'max-width:320px', 'background:#0f172a', 'color:#f8fafc',
+        'border:1px solid rgba(255,255,255,0.2)', 'border-radius:10px', 'padding:6px',
+        'box-shadow:0 12px 30px rgba(0,0,0,0.45)', 'font:500 12px/1.35 Segoe UI,system-ui,sans-serif',
+        'z-index:2147483647'
+      ].join(';');
     }
 
     // Minimize button (—) -> shrinks into Mini-Dock Bubble
@@ -485,11 +524,86 @@
       };
     }
 
+    if (pickerBtn && pickerMenu) {
+      const sendDirectItem = (url, quality, label) => {
+        try {
+          chrome.runtime.sendMessage({
+            type: 'download',
+            url,
+            referrer: location.href,
+            origin: location.origin,
+            videoQuality: quality || 'best',
+            source: `Bộ chọn luồng Duytai (${label})`
+          }, () => { const _ = chrome.runtime.lastError; });
+        } catch (_) {}
+        pickerMenu.style.display = 'none';
+      };
+
+      const renderPickerItems = () => {
+        pickerMenu.innerHTML = '';
+        const presets = [
+          { q: 'best', label: 'Tối đa tự động (8K/4K/1080p)' },
+          { q: '4k', label: '4K Ultra HD (2160p)' },
+          { q: '1080p', label: 'Full HD (1080p)' },
+          { q: '720p', label: 'HD (720p)' },
+          { q: 'audio', label: 'Chỉ Âm thanh (M4A)' }
+        ];
+        const baseTarget = resolveTargetUrl();
+        for (const p of presets) {
+          const row = document.createElement('div');
+          row.textContent = `⬇ ${p.label}`;
+          row.style.cssText = 'padding:6px 8px;border-radius:6px;cursor:pointer;';
+          row.onmouseenter = () => (row.style.background = 'rgba(56,189,248,0.22)');
+          row.onmouseleave = () => (row.style.background = 'transparent');
+          row.onclick = (ev) => {
+            if (!ev.isTrusted) return;
+            ev.stopPropagation();
+            sendDirectItem(baseTarget, p.q, p.label);
+          };
+          pickerMenu.appendChild(row);
+        }
+        if (sniffedMediaItems.length > 0) {
+          const sep = document.createElement('div');
+          sep.style.cssText = 'height:1px;background:rgba(255,255,255,0.16);margin:5px 0;';
+          pickerMenu.appendChild(sep);
+          for (const it of sniffedMediaItems.slice(0, 8)) {
+            const row = document.createElement('div');
+            const mb = it.sizeBytes > 0 ? ` · ${(it.sizeBytes / 1048576).toFixed(1)} MB` : '';
+            row.textContent = `🎬 [${String(it.type || 'MEDIA').toUpperCase()}] ${it.label || 'Stream'}${mb}`;
+            row.style.cssText = 'padding:5px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#7dd3fc;';
+            row.onmouseenter = () => (row.style.background = 'rgba(56,189,248,0.22)');
+            row.onmouseleave = () => (row.style.background = 'transparent');
+            row.onclick = (ev) => {
+              if (!ev.isTrusted) return;
+              ev.stopPropagation();
+              sendDirectItem(it.url, 'best', it.label || it.type);
+            };
+            pickerMenu.appendChild(row);
+          }
+        }
+      };
+
+      pickerBtn.onclick = (e) => {
+        if (!e.isTrusted || moved) return;
+        e.stopPropagation();
+        if (pickerMenu.style.display === 'block') {
+          pickerMenu.style.display = 'none';
+        } else {
+          renderPickerItems();
+          pickerMenu.style.display = 'block';
+        }
+      };
+    }
+
     widget.appendChild(grip);
     widget.appendChild(btn);
     if (divider && audioBtn) {
       widget.appendChild(divider);
       widget.appendChild(audioBtn);
+    }
+    if (pickerBtn && pickerMenu) {
+      widget.appendChild(pickerBtn);
+      widget.appendChild(pickerMenu);
     }
     widget.appendChild(minBtn);
     widget.appendChild(closeBtn);

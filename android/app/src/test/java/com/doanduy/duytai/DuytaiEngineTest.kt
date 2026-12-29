@@ -148,6 +148,51 @@ class DuytaiEngineTest {
             val badState = engine.jobList.value.firstOrNull { it.id == badId }
             assertEquals(JobStatus.ERROR, badState?.status)
             assertTrue(localFile.exists() && localFile.readText() == "SAFE_BYTES")
+
+            // Verify v8.0 CloudResolver parity, HLS parsers, and AutoMax warmup/plateau controller
+            assertEquals(
+                "https://drive.usercontent.google.com/download?id=ABC123&export=download&confirm=t",
+                DuytaiEngine.resolveCloudDirectUrl("https://drive.google.com/file/d/ABC123/view?usp=sharing")
+            )
+            assertEquals(
+                "https://www.dropbox.com/scl/fi/xyz/app.zip?rlkey=1&dl=1",
+                DuytaiEngine.resolveCloudDirectUrl("https://www.dropbox.com/scl/fi/xyz/app.zip?rlkey=1&dl=0")
+            )
+            assertEquals(
+                "https://raw.githubusercontent.com/Doanduy09/DuyTai/main/README.md",
+                DuytaiEngine.resolveCloudDirectUrl("https://github.com/Doanduy09/DuyTai/blob/main/README.md")
+            )
+            assertEquals(
+                "https://gitlab.com/org/repo/-/raw/main/file.bin",
+                DuytaiEngine.resolveCloudDirectUrl("https://gitlab.com/org/repo/-/blob/main/file.bin")
+            )
+            assertEquals(
+                "https://huggingface.co/org/model/resolve/main/model.bin",
+                DuytaiEngine.resolveCloudDirectUrl("https://huggingface.co/org/model/blob/main/model.bin")
+            )
+            assertEquals(
+                "https://pixeldrain.com/api/file/XyZ99?download",
+                DuytaiEngine.resolveCloudDirectUrl("https://pixeldrain.com/u/XyZ99")
+            )
+            val bestVar = DuytaiEngine.selectBestHlsVariant(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\nhigh/index.m3u8\n",
+                "https://cdn.example.com/live/master.m3u8"
+            )
+            assertEquals("https://cdn.example.com/live/high/index.m3u8", bestVar)
+            val segs = DuytaiEngine.parseHlsMediaSegments("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n", bestVar!!)
+            assertEquals(listOf("https://cdn.example.com/live/high/seg0.ts", "https://cdn.example.com/live/high/seg1.ts"), segs)
+
+            // AutoMax warmup & 2-window plateau
+            var aState = DuytaiEngine.AutoMaxState()
+            var step = DuytaiEngine.stepAutoMax(4, 64, 1000L, 0L, 64L * 1024 * 1024, 400L, aState)
+            step = DuytaiEngine.stepAutoMax(step.first, 64, 2000L, 1024L * 1024, 63L * 1024 * 1024, 400L, step.second)
+            assertEquals(8, step.first)
+            step = DuytaiEngine.stepAutoMax(step.first, 64, 2600L, 1600L * 1024, 62L * 1024 * 1024, 400L, step.second)
+            assertEquals(8, step.first) // still inside 1200ms warmup
+            step = DuytaiEngine.stepAutoMax(step.first, 64, 3300L, 2300L * 1024, 61L * 1024 * 1024, 400L, step.second)
+            assertEquals(8, step.first) // 1st plateau window
+            step = DuytaiEngine.stepAutoMax(step.first, 64, 4000L, 3000L * 1024, 60L * 1024 * 1024, 400L, step.second)
+            assertEquals(4, step.first) // 2nd plateau window -> rollback
         } finally {
             engine.shutdown()
             serverSocket.close()

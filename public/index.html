@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.9.7 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v8.0.0 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -1182,7 +1182,7 @@
     <div class="menu-left">
       <div class="app-icon-badge" style="display:flex;align-items:center;gap:6px;">
         <img src="/logo.png" alt="D" style="width:18px;height:18px;border-radius:4px;" />
-        <span id="brandVersionLabel">Duytai v7.9.7</span>
+        <span id="brandVersionLabel">Duytai v8.0.0</span>
       </div>
 
       <div class="menu-wrap">
@@ -1466,7 +1466,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.7</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v8.0.0</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1666,7 +1666,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.7</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v8.0.0</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1682,6 +1682,18 @@
         <div class="form-row">
           <label>Giới hạn tốc độ toàn cục (KB/s — 0 = Không giới hạn):</label>
           <input type="number" id="optGlobalLimitKB" value="0" min="0" step="1024" />
+        </div>
+        <div class="form-row">
+          <label>Chế độ Proxy (HTTP / HTTPS / SOCKS5):</label>
+          <select id="optProxyMode">
+            <option value="none" selected>Trực tiếp (Không dùng Proxy)</option>
+            <option value="system">Theo biến môi trường hệ thống (HTTP_PROXY / HTTPS_PROXY)</option>
+            <option value="manual">Tự cấu hình Proxy thủ công</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Địa chỉ Proxy (vd: http://127.0.0.1:7890 hoặc socks5://127.0.0.1:1080):</label>
+          <input type="text" id="optProxyUrl" placeholder="http://user:pass@host:port hoặc socks5://host:port" />
         </div>
         <div class="form-row">
           <label><input type="checkbox" id="optAutoCapture" checked style="width:auto; margin-right:6px;" onchange="setAutoCapture(this.checked)" /> Tự động chạy ngầm ở Khay hệ thống (System Tray) và bắt link khi Copy vào Clipboard</label>
@@ -1706,7 +1718,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.7</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v8.0.0</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -2440,7 +2452,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.7`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v8.0.0`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = job.recoveryAt
@@ -2866,6 +2878,36 @@
     }
 
     // Modals management
+    let interceptLeaseTimer = null;
+
+    function stopInterceptLeaseTimer() {
+      if (interceptLeaseTimer) {
+        clearInterval(interceptLeaseTimer);
+        interceptLeaseTimer = null;
+      }
+    }
+
+    function ackIntercept(id, action) {
+      if (!id) return;
+      apiFetch('/api/intercept-ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [id], action })
+      }).catch(() => {});
+    }
+
+    function startInterceptLeaseTimer(id) {
+      stopInterceptLeaseTimer();
+      if (!id) return;
+      interceptLeaseTimer = setInterval(() => {
+        if (!document.getElementById('addUrlModalBackdrop').classList.contains('open')) {
+          stopInterceptLeaseTimer();
+          return;
+        }
+        ackIntercept(id, 'extend');
+      }, 8000);
+    }
+
     function enqueueOrOpenIntercept(item) {
       if (!item || !item.url || !autoCaptureEnabled) return;
       if (document.querySelector('.modal-backdrop.open')) {
@@ -2873,6 +2915,7 @@
         return;
       }
       openAddUrlModal(item.url, item.fileName || '', {
+        id: item.id || '',
         headers: item.headers || null,
         headersOrigin: item.headersOrigin || '',
         videoQuality: item.videoQuality || '',
@@ -2891,9 +2934,13 @@
       } catch {}
     };
 
-    function closeModal(id) {
+    function closeModal(id, reason = 'dismissed') {
       document.getElementById(id).classList.remove('open');
       if (id === 'addUrlModalBackdrop') {
+        stopInterceptLeaseTimer();
+        if (pendingInterceptMeta && pendingInterceptMeta.id && reason === 'dismissed') {
+          ackIntercept(pendingInterceptMeta.id, 'dismissed');
+        }
         pendingInterceptMeta = null;
         if (queuedIntercepts.length > 0 && !document.querySelector('.modal-backdrop.open')) {
           const next = queuedIntercepts.shift();
@@ -3001,6 +3048,11 @@
         dirField.value = (pendingInterceptMeta && pendingInterceptMeta.saveDir) ? pendingInterceptMeta.saveDir : defaultSaveDir;
       }
       document.getElementById('addUrlModalBackdrop').classList.add('open');
+      if (pendingInterceptMeta && pendingInterceptMeta.id) {
+        startInterceptLeaseTimer(pendingInterceptMeta.id);
+      } else {
+        stopInterceptLeaseTimer();
+      }
       if (!urlField.value && autoCaptureEnabled && navigator.clipboard && navigator.clipboard.readText) {
         try {
           const clip = (await navigator.clipboard.readText()).trim();
@@ -3040,7 +3092,9 @@
           headers['Cookie'] = cookieRaw;
         }
       }
+      const interceptId = pendingInterceptMeta && pendingInterceptMeta.id ? pendingInterceptMeta.id : '';
       pendingInterceptMeta = null;
+      stopInterceptLeaseTimer();
       modalDirEdited = false;
       modalProbeSeq++;
       document.getElementById('modalUrlInput').value = '';
@@ -3050,10 +3104,11 @@
       document.getElementById('modalReuseVerified').checked = false;
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
-      closeModal('addUrlModalBackdrop');
+      closeModal('addUrlModalBackdrop', 'accepted');
       const jobPayload = { url, fileName, ...connection, videoQuality, headers, expectedHash, reuseVerified, autoCategory: !saveDir };
       if (saveDir) jobPayload.saveDir = saveDir;
       if (headersOrigin) jobPayload.headersOrigin = headersOrigin;
+      if (interceptId) jobPayload.interceptId = interceptId;
       await createJob(jobPayload);
     }
 
@@ -3162,9 +3217,20 @@
       closeModal('batchModalBackdrop');
     }
 
-    function openOptionsModal() {
+    async function openOptionsModal() {
       const limitEl = document.getElementById('optGlobalLimitKB');
       if (limitEl) limitEl.value = Math.round((lastGlobalLimitBps || 0) / 1024);
+      try {
+        const res = await apiFetch('/api/scheduler');
+        if (res.ok) {
+          const data = await res.json();
+          const sc = data.scheduler || {};
+          const pm = document.getElementById('optProxyMode');
+          const pu = document.getElementById('optProxyUrl');
+          if (pm && sc.proxyMode) pm.value = sc.proxyMode;
+          if (pu) pu.value = sc.proxyUrl || '';
+        }
+      } catch {}
       document.getElementById('optionsModalBackdrop').classList.add('open');
     }
 
@@ -3180,6 +3246,24 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bps: limitKB > 0 ? limitKB * 1024 : 0 })
       });
+      const pmEl = document.getElementById('optProxyMode');
+      const puEl = document.getElementById('optProxyUrl');
+      if (pmEl) {
+        const proxyPayload = { proxyMode: pmEl.value };
+        const rawProxy = puEl ? puEl.value.trim() : '';
+        if (pmEl.value === 'none') proxyPayload.proxyUrl = '';
+        else if (rawProxy && !rawProxy.includes('***')) proxyPayload.proxyUrl = rawProxy;
+        const pRes = await apiFetch('/api/scheduler', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(proxyPayload)
+        });
+        if (!pRes.ok) {
+          const err = await pRes.json().catch(() => ({}));
+          alert(err.error || 'Cấu hình Proxy không hợp lệ');
+          return;
+        }
+      }
       closeModal('optionsModalBackdrop');
     }
 

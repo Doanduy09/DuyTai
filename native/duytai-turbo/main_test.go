@@ -359,13 +359,121 @@ func TestAutoMaxRejectsUnproductiveConnectionIncrease(t *testing.T) {
 	if e.effectiveConns != 8 {
 		t.Fatalf("expected probe from 4 to 8, got %d", e.effectiveConns)
 	}
-	e.tuneAutoMaxLocked(&sample, 3000, 2*1024*1024, false)
+	// Inside 1200ms default RTT warmup (t=2600 < 3200): MUST NOT roll back prematurely
+	e.tuneAutoMaxLocked(&sample, 2600, 1600*1024, false)
+	if e.effectiveConns != 8 {
+		t.Fatalf("expected warmup guard to hold 8 connections at t=2600, got %d", e.effectiveConns)
+	}
+	// First post-warmup flat window (t=3300): increment plateauCount, still hold 8
+	e.tuneAutoMaxLocked(&sample, 3300, 2300*1024, false)
+	if e.effectiveConns != 8 || sample.plateauCount != 1 {
+		t.Fatalf("expected 1st plateau window to hold 8 (plateauCount=1), got %d (%d)", e.effectiveConns, sample.plateauCount)
+	}
+	// Second consecutive post-warmup flat window (t=4000): roll back to 4
+	e.tuneAutoMaxLocked(&sample, 4000, 3000*1024, false)
 	if e.effectiveConns != 4 || e.connectionReason != "throughput-plateau" {
-		t.Fatalf("expected plateau rollback, got %d (%s)", e.effectiveConns, e.connectionReason)
+		t.Fatalf("expected plateau rollback to 4, got %d (%s)", e.effectiveConns, e.connectionReason)
+	}
+	// Changing budgetGen resets sample cleanly
+	e.budgetGen = 2
+	e.tuneAutoMaxLocked(&sample, 4500, 3500*1024, false)
+	if sample.budgetGen != 2 || sample.baseline != 0 {
+		t.Fatal("expected budgetGen change to reset autoMaxSample")
 	}
 	e.rateLimitUntilMs = 10000
-	e.tuneAutoMaxLocked(&sample, 4000, 3*1024*1024, false)
+	e.tuneAutoMaxLocked(&sample, 5000, 4000*1024, false)
 	if sample.at != 0 || e.effectiveConns != 4 {
 		t.Fatal("controller must not open connections during a Retry-After cooldown")
+	}
+}
+
+func TestContiguousCommittedAndBackupJournalRecovery(t *testing.T) {
+	dir := t.TempDir()
+	dataPath := filepath.Join(dir, "sample.bin")
+	if err := os.WriteFile(dataPath, make([]byte, 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := dataPath + ".hyper.json"
+
+	s0 := &Segment{id: 0, start: 0, status: "completed"}
+	s0.end.Store(99)
+	s0.current.Store(100)
+	s0.committed.Store(100)
+
+	s1 := &Segment{id: 1, start: 100, status: "downloading"}
+	s1.end.Store(199)
+	s1.current.Store(150)
+	s1.committed.Store(140)
+
+	s2 := &Segment{id: 2, start: 200, status: "completed"}
+	s2.end.Store(299)
+	s2.current.Store(300)
+	s2.committed.Store(300)
+
+	e := &TurboEngine{
+		cfg:           StartConfig{ID: "bak-test-1", URL: "https://example.test/sample.bin", MaxConnections: 4},
+		finalURL:      "https://example.test/sample.bin",
+		filePath:      dataPath,
+		stateFilePath: journalPath,
+		totalBytes:    300,
+		acceptRanges:  true,
+		etag:          `"strong-v1"`,
+		segments:      []*Segment{s0, s1, s2},
+		frontier:      300,
+	}
+	if got := e.computeContiguousCommittedLocked(); got != 140 {
+		t.Fatalf("expected contiguous committed prefix 140, got %d", got)
+	}
+
+	// Write valid journal -> write second time to populate .bak -> corrupt primary -> recover from .bak
+	e.saveJournal(false, false)
+	e.saveJournal(false, false)
+	if err := os.WriteFile(journalPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e2 := &TurboEngine{
+		cfg:           StartConfig{ID: "bak-test-1", URL: "https://example.test/sample.bin", MaxConnections: 4},
+		finalURL:      "https://example.test/sample.bin",
+		filePath:      dataPath,
+		stateFilePath: journalPath,
+		totalBytes:    300,
+		acceptRanges:  true,
+		etag:          `"strong-v1"`,
+	}
+	if !e2.tryLoadJournal() {
+		t.Fatal("expected recovery from .hyper.json.bak when primary journal is corrupt")
+	}
+	// Weak ETag must be rejected
+	e3 := &TurboEngine{
+		cfg:           StartConfig{ID: "bak-test-1", URL: "https://example.test/sample.bin", MaxConnections: 4},
+		finalURL:      "https://example.test/sample.bin",
+		filePath:      dataPath,
+		stateFilePath: journalPath,
+		totalBytes:    300,
+		acceptRanges:  true,
+		etag:          `W/"weak-v1"`,
+	}
+	if e3.tryLoadJournal() {
+		t.Fatal("expected weak ETag mismatch to reject resume journal")
+	}
+}
+
+func TestProxySSRFBlocksPrivateTargetWhileAllowingLocalProxy(t *testing.T) {
+	em := newEmitter()
+	defer em.Close()
+	eng := newTurboEngine(StartConfig{
+		ID:             "proxy-ssrf-test",
+		URL:            "http://127.0.0.1:9999/secret.bin",
+		SaveDir:        t.TempDir(),
+		MaxConnections: 2,
+		EnforceSafeURL: true,
+		ProxyURL:       "http://127.0.0.1:7890",
+	}, em)
+	req, err := http.NewRequest("GET", "http://127.0.0.1:9999/secret.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.transports[0].Proxy(req); err == nil {
+		t.Fatal("expected SSRF guard to block private/loopback target even when HTTP proxy is configured")
 	}
 }

@@ -1,3 +1,4 @@
+// [VERIFIED-GOLDEN: v8-0-parallel-repair | 2026-12-29 | DO NOT MODIFY UNLESS TARGETED]
 'use strict';
 
 const fs = require('node:fs/promises');
@@ -13,6 +14,8 @@ const MAX_BLOCK = 1024 * 1024;
 const MAX_PARTS = 65536;
 const MAX_MANIFEST_BYTES = 5 * 1024 * 1024;
 const SHA256 = /^[a-f0-9]{64}$/i;
+const REPAIR_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
+const REPAIR_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
 
 function parseRepairManifest(input) {
   if (!input || input.version !== 1 || typeof input.sha256 !== 'string' || !SHA256.test(input.sha256) ||
@@ -60,7 +63,7 @@ async function requestBlock(url, start, length, size, { validate = assertSafeRem
     const transport = parsed.protocol === 'https:' ? https : http;
     const addresses = parsed._resolvedAddresses.map(address => ({ address, family: net.isIP(address) }));
     const req = transport.get(parsed, {
-      agent: false,
+      agent: parsed.protocol === 'https:' ? REPAIR_HTTPS_AGENT : REPAIR_HTTP_AGENT,
       signal: AbortSignal.timeout(15000),
       headers: { Range: 'bytes=' + start + '-' + end, 'Accept-Encoding': 'identity' },
       lookup(_hostname, options, callback) {
@@ -150,6 +153,15 @@ async function makeRepairManifest(inputFile, manifestFile, mirrors, blockSize = 
 }
 
 
+async function writeAllAtOffset(handle, data, start) {
+  let written = 0;
+  while (written < data.length) {
+    const result = await handle.write(data, written, data.length - written, start + written);
+    if (result.bytesWritten <= 0) throw new Error('Không ghi được khối đã xác minh');
+    written += result.bytesWritten;
+  }
+}
+
 async function repairWithManifest(inputFile, outputFile, rawManifest, fetchBlock = requestBlock) {
   const manifest = parseRepairManifest(rawManifest);
   const input = path.resolve(inputFile);
@@ -168,41 +180,75 @@ async function repairWithManifest(inputFile, outputFile, rawManifest, fetchBlock
   let ownsPartial = false;
   let reusedBytes = 0;
   let downloadedBytes = 0;
-  let preferredMirror = 0;
   try {
     const stat = await source.stat();
     if (!stat.isFile()) throw new Error('Đầu vào phải là tệp thường');
     target = await fs.open(partial, 'wx', 0o600);
     ownsPartial = true;
+
+    // Pass 1: Scan source blocks sequentially with reusable buffer; copy valid blocks directly, queue damaged ones.
+    const damaged = [];
+    const scanBuf = Buffer.allocUnsafe(manifest.blockSize);
     for (let index = 0; index < manifest.blocks.length; index++) {
       const start = index * manifest.blockSize;
       const length = Math.min(manifest.blockSize, manifest.size - start);
       const expected = manifest.blocks[index];
-      let data = Buffer.allocUnsafe(length);
-      const { bytesRead } = await source.read(data, 0, length, start);
-      if (bytesRead === length && digest(data) === expected) {
+      const { bytesRead } = await source.read(scanBuf, 0, length, start);
+      const view = scanBuf.subarray(0, length);
+      if (bytesRead === length && digest(view) === expected) {
+        await writeAllAtOffset(target, view, start);
         reusedBytes += length;
       } else {
-        data = null;
-        for (let attempt = 0; attempt < manifest.mirrors.length; attempt++) {
-          const mirror = (preferredMirror + attempt) % manifest.mirrors.length;
-          const block = await fetchBlock(manifest.mirrors[mirror], start, length, manifest.size).catch(() => null);
-          if (Buffer.isBuffer(block) && block.length === length && digest(block) === expected) {
-            data = block;
-            preferredMirror = mirror;
-            break;
-          }
-        }
-        if (!data) throw new Error('Không tìm được dữ liệu đúng SHA-256 cho khối ' + (index + 1));
-        downloadedBytes += length;
-      }
-      let written = 0;
-      while (written < length) {
-        const result = await target.write(data, written, length - written, start + written);
-        if (result.bytesWritten <= 0) throw new Error('Không ghi được khối đã xác minh');
-        written += result.bytesWritten;
+        damaged.push({ index, start, length, expected });
       }
     }
+
+    // Pass 2: Repair damaged blocks in parallel across ranked mirrors (ties preserve manifest order).
+    if (damaged.length > 0) {
+      const mirrorStats = manifest.mirrors.map((url, idx) => ({ url, idx, failures: 0, ewmaMs: 0 }));
+      const rankMirrors = () => mirrorStats.slice().sort((a, b) =>
+        a.failures - b.failures || a.ewmaMs - b.ewmaMs || a.idx - b.idx
+      );
+      let cursor = 0;
+      let fatalErr = null;
+      const concurrency = Math.min(16, Math.max(1, damaged.length));
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (!fatalErr) {
+          const pos = cursor++;
+          if (pos >= damaged.length) break;
+          const blk = damaged[pos];
+          let data = null;
+          const ordered = rankMirrors();
+          for (let attempt = 0; attempt < ordered.length; attempt++) {
+            const m = ordered[attempt];
+            const t0 = Date.now();
+            const block = await fetchBlock(m.url, blk.start, blk.length, manifest.size).catch(() => null);
+            const dt = Math.max(1, Date.now() - t0);
+            if (Buffer.isBuffer(block) && block.length === blk.length && digest(block) === blk.expected) {
+              m.ewmaMs = m.ewmaMs > 0 ? m.ewmaMs * 0.7 + dt * 0.3 : dt;
+              m.failures = Math.max(0, m.failures - 1);
+              data = block;
+              break;
+            }
+            m.failures++;
+          }
+          if (!data) {
+            fatalErr = new Error('Không tìm được dữ liệu đúng SHA-256 cho khối ' + (blk.index + 1));
+            return;
+          }
+          try {
+            await writeAllAtOffset(target, data, blk.start);
+            downloadedBytes += blk.length;
+          } catch (wErr) {
+            fatalErr = wErr;
+            return;
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (fatalErr) throw fatalErr;
+    }
+
     await target.sync();
     await target.close();
     target = null;

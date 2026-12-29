@@ -621,7 +621,15 @@ class DownloadJob extends EventEmitter {
     this.videoQuality = normalizeVideoQuality(options.videoQuality); // best | 12k | 8k | 4k | 2k | 1080p | 720p | 480p | 360p | audio
     this.maxBytesLimit = options.maxBytesLimit || 0; // Optional cap for partial benchmark tests
     this.allowInsecureTls = Boolean(options.allowInsecureTls);
+    this.proxyUrl = typeof options.proxyUrl === 'string' ? options.proxyUrl.trim() : '';
     this._keepStateOnComplete = Boolean(options._keepStateOnComplete);
+    this._nativeContiguousCommitted = 0;
+    this._lastDatasyncAt = 0;
+    this._measuredRttMs = 0;
+    this._autoWarmupUntil = 0;
+    this._autoPlateauCount = 0;
+    this._autoHoldMs = 4000;
+    this._hlsLiveStop = false;
     this.userAgent = options.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
     this.status = 'queued'; // queued | resolving | probing | downloading | muxing | paused | completed | error | canceled
@@ -882,8 +890,8 @@ class DownloadJob extends EventEmitter {
         return;
       }
 
-      // 2. Check if URL is a YouTube / Social Video Platform URL
-      if (this._isYouTubeOrMediaUrl(this.url)) {
+      // 2. Check if URL is a YouTube / Social Video Platform / MPEG-DASH (.mpd) URL
+      if (this._isYouTubeOrMediaUrl(this.url) || this._isDashManifestUrl(this.url)) {
         await this._abortYoutubeSubJobs(false);
         if (epoch !== this._runEpoch) return;
         this.resolverType = 'youtube';
@@ -923,6 +931,9 @@ class DownloadJob extends EventEmitter {
       if (epoch !== this._runEpoch) return;
       const handledByNative = await this._executeNativeTurboPipeline(epoch);
         if (handledByNative || epoch !== this._runEpoch) return;
+        if (this.proxyUrl) {
+          throw new Error('Không thể chuyển sang JS fallback khi đang bật Proxy (tránh lộ IP gốc)');
+        }
         this.engineUsed = 'js';
       }
 
@@ -962,6 +973,11 @@ class DownloadJob extends EventEmitter {
         if (this._isHlsManifestUrl(this.finalUrl) || /mpegurl/i.test(this.mimeType || '')) {
           this.resolverType = 'hls';
           await this._executeHlsMultiSegmentPipeline(epoch);
+          return;
+        }
+        if (this._isDashManifestUrl(this.finalUrl) || /dash\+xml/i.test(this.mimeType || '')) {
+          this.resolverType = 'youtube';
+          await this._executeYouTubeMultiStreamPipeline();
           return;
         }
 
@@ -1125,6 +1141,15 @@ class DownloadJob extends EventEmitter {
     if (cap === this.connectionBudget) return;
     this.connectionBudget = cap;
     this._autoSample = null;
+    this._autoWarmupUntil = 0;
+    this._autoPlateauCount = 0;
+    if (Array.isArray(this._ytSubJobs) && this._ytSubJobs.length === 2) {
+      const vCap = Math.max(1, Math.round(cap * 0.75));
+      const aCap = Math.max(1, cap - vCap);
+      this._ytSubJobs[0]?.setConnectionBudget(vCap);
+      this._ytSubJobs[1]?.setConnectionBudget(aCap);
+      return;
+    }
     const proc = this._nativeTurboProc;
     if (proc?.stdin?.writable && !proc.stdin.destroyed) {
       try {
@@ -1209,6 +1234,7 @@ class DownloadJob extends EventEmitter {
       userAgent: this.userAgent,
       allowInsecureTls: Boolean(this.allowInsecureTls),
       enforceSafeUrl: Boolean(this.enforceSafeUrl || this._rootIsPublic),
+      proxyUrl: this.proxyUrl || '',
       keepStateOnComplete: Boolean(this._keepStateOnComplete),
       initialLimitBps: Math.max(0, Math.round(this._nativeLimitBps || 0)),
       reservedPaths
@@ -1318,6 +1344,9 @@ class DownloadJob extends EventEmitter {
         if (ev.type === 'progress') {
           if (epoch !== this._runEpoch || this.status !== 'downloading') return;
           if (typeof ev.downloadedBytes === 'number') this.downloadedBytes = ev.downloadedBytes;
+          if (typeof ev.contiguousCommitted === 'number' && ev.contiguousCommitted >= 0) {
+            this._nativeContiguousCommitted = ev.contiguousCommitted;
+          }
           if (typeof ev.totalBytes === 'number' && ev.totalBytes > 0) this.totalBytes = ev.totalBytes;
           if (typeof ev.currentSpeedBps === 'number') this.currentSpeedBps = ev.currentSpeedBps;
           if (typeof ev.peakSpeedBps === 'number' && ev.peakSpeedBps > this.peakSpeedBps) {
@@ -1355,6 +1384,9 @@ class DownloadJob extends EventEmitter {
           if (epoch !== this._runEpoch && this.status !== 'paused') return;
           pausedEvent = ev;
           if (typeof ev.downloadedBytes === 'number') this.downloadedBytes = ev.downloadedBytes;
+          if (typeof ev.contiguousCommitted === 'number' && ev.contiguousCommitted >= 0) {
+            this._nativeContiguousCommitted = ev.contiguousCommitted;
+          }
           if (typeof ev.totalBytes === 'number' && ev.totalBytes > 0) this.totalBytes = ev.totalBytes;
           if (typeof ev.peakSpeedBps === 'number' && ev.peakSpeedBps > this.peakSpeedBps) {
             this.peakSpeedBps = ev.peakSpeedBps;
@@ -1557,11 +1589,18 @@ class DownloadJob extends EventEmitter {
     return /^https?:\/\/[^?#]+\.m3u8(?:$|[?#])/i.test(String(u || ''));
   }
 
+  _isDashManifestUrl(u) {
+    return /^https?:\/\/[^?#]+\.mpd(?:$|[?#])/i.test(String(u || ''));
+  }
+
   _isYouTubeOrMediaUrl(u) {
     return /^https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/|tiktok\.com\/.+|facebook\.com\/(?:watch|reel|[^/]+\/videos\/)|fb\.watch\/|vimeo\.com\/\d+|bilibili\.com\/video\/|dailymotion\.com\/video\/|twitch\.tv\/videos\/)/i.test(String(u || ''));
   }
 
-  async _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null, signal = null) {
+  async _fetchResource(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null, signal = null, byteRange = null) {
+    if (this.proxyUrl) {
+      throw new Error('Chế độ Proxy không hỗ trợ tải JS trực tiếp (tránh lộ IP gốc); vui lòng dùng Native Go Turbo hoặc tắt Proxy');
+    }
     if (redirectCount > 8) throw new Error('Too many redirects in HLS fetch');
     if (signal && signal.aborted) throw new Error('HLS fetch aborted');
     await this._assertSubresourceSafe(targetUrl);
@@ -1580,6 +1619,11 @@ class DownloadJob extends EventEmitter {
     };
     if (!headers.Referer && !headers.referer) {
       headers['Referer'] = `${parsed.protocol}//${parsed.host}/`;
+    }
+    if (byteRange && Number.isFinite(byteRange.length) && byteRange.length > 0) {
+      const start = Math.max(0, byteRange.offset || 0);
+      const end = start + byteRange.length - 1;
+      headers['Range'] = `bytes=${start}-${end}`;
     }
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -1601,8 +1645,12 @@ class DownloadJob extends EventEmitter {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
           const nextHeaders = stripCrossOriginSensitiveHeaders(baseHeaders, safeUrlOrigin(targetUrl), nextUrl);
-          return this._fetchBuffer(nextUrl, timeoutMs, redirectCount + 1, nextHeaders, signal)
+          return this._fetchResource(nextUrl, timeoutMs, redirectCount + 1, nextHeaders, signal, byteRange)
             .then(v => done(resolve, v), e => done(reject, e));
+        }
+        if (byteRange && code !== 206) {
+          res.resume();
+          return done(reject, new Error(`Expected HTTP 206 for EXT-X-BYTERANGE, got HTTP ${code}`));
         }
         if (code < 200 || code >= 300) {
           res.resume();
@@ -1610,7 +1658,13 @@ class DownloadJob extends EventEmitter {
         }
         const chunks = [];
         res.on('data', c => chunks.push(c));
-        res.on('end', () => done(resolve, Buffer.concat(chunks)));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          if (byteRange && buf.length !== byteRange.length) {
+            return done(reject, new Error(`Short EXT-X-BYTERANGE read: got ${buf.length}, expected ${byteRange.length}`));
+          }
+          done(resolve, { buffer: buf, finalUrl: targetUrl, statusCode: code, headers: res.headers });
+        });
         res.on('error', e => done(reject, e));
       });
       const onAbort = () => {
@@ -1627,6 +1681,54 @@ class DownloadJob extends EventEmitter {
     });
   }
 
+  async _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null, signal = null, byteRange = null) {
+    const r = await this._fetchResource(targetUrl, timeoutMs, redirectCount, reqHeaders, signal, byteRange);
+    return r.buffer;
+  }
+
+  async _writeAllHandle(handle, buf) {
+    let written = 0;
+    while (written < buf.length) {
+      const { bytesWritten } = await handle.write(buf, written, buf.length - written);
+      if (bytesWritten <= 0) throw new Error('Short write while saving HLS segment');
+      written += bytesWritten;
+    }
+  }
+
+  async _atomicRenameWithRetry(src, dst, retries = 6) {
+    let lastErr;
+    for (let i = 0; i < retries; i++) {
+      try {
+        await fsp.rename(src, dst);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = err && err.code;
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') throw err;
+        await new Promise(r => setTimeout(r, 15 * Math.pow(2, i)));
+      }
+    }
+    throw lastErr;
+  }
+
+  _isValidMpegTsSync(filePath) {
+    let fd = null;
+    try {
+      const st = fs.statSync(filePath);
+      if (!st || st.size <= 0) return false;
+      fd = fs.openSync(filePath, 'r');
+      const sample = Buffer.alloc(Math.min(189, st.size));
+      fs.readSync(fd, sample, 0, sample.length, 0);
+      if (sample[0] !== 0x47) return false;
+      if (sample.length >= 189 && sample[188] !== 0x47) return false;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== null) try { fs.closeSync(fd); } catch {}
+    }
+  }
+
   async _executeHlsMultiSegmentPipeline(epoch = this._runEpoch) {
     this.status = 'probing';
     this.serverHeader = 'Duytai Native HLS 64-Thread Engine';
@@ -1640,19 +1742,40 @@ class DownloadJob extends EventEmitter {
     const signal = ac.signal;
 
     let manifestUrl = this.finalUrl || this.url;
-    let manifestText = (await this._fetchBuffer(manifestUrl, 15000, 0, null, signal)).toString('utf8');
+    const masterRes = await this._fetchResource(manifestUrl, 15000, 0, null, signal);
     if (epoch !== this._runEpoch || signal.aborted) return;
+    manifestUrl = masterRes.finalUrl || manifestUrl;
+    this.finalUrl = manifestUrl;
+    let manifestText = masterRes.buffer.toString('utf8');
+    let audioPlaylistUrl = '';
 
-    // 1. Resolve Master Playlist (#EXT-X-STREAM-INF) -> pick highest BANDWIDTH variant
+    // 1. Resolve Master Playlist (#EXT-X-STREAM-INF) -> pick highest BANDWIDTH variant + detached #EXT-X-MEDIA:TYPE=AUDIO rendition
     if (manifestText.includes('#EXT-X-STREAM-INF')) {
       const lines = manifestText.split(/\r?\n/);
+      const audioGroups = new Map();
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+        const typeM = /TYPE=([^,\s]+)/i.exec(line);
+        const groupM = /GROUP-ID="([^"]+)"/i.exec(line);
+        const uriM = /URI="([^"]+)"/i.exec(line);
+        if (typeM && typeM[1].toUpperCase() === 'AUDIO' && groupM && uriM) {
+          const isDefault = /DEFAULT=YES/i.test(line);
+          const list = audioGroups.get(groupM[1]) || [];
+          list.push({ uri: new URL(uriM[1], manifestUrl).toString(), isDefault });
+          audioGroups.set(groupM[1], list);
+        }
+      }
+
       let bestBw = -1;
       let bestVariant = '';
+      let bestAudioGroup = '';
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (line.startsWith('#EXT-X-STREAM-INF:')) {
           const bwM = /BANDWIDTH=(\d+)/i.exec(line);
           const bw = bwM ? parseInt(bwM[1], 10) : 0;
+          const agM = /AUDIO="([^"]+)"/i.exec(line);
           for (let j = i + 1; j < lines.length; j++) {
             const nextLine = lines[j].trim();
             if (!nextLine) continue;
@@ -1660,79 +1783,127 @@ class DownloadJob extends EventEmitter {
               if (bw >= bestBw) {
                 bestBw = bw;
                 bestVariant = new URL(nextLine, manifestUrl).toString();
+                bestAudioGroup = agM ? agM[1] : '';
               }
             }
             break;
           }
         }
       }
+      if (bestAudioGroup && audioGroups.has(bestAudioGroup)) {
+        const renditions = audioGroups.get(bestAudioGroup);
+        const chosen = renditions.find(r => r.isDefault) || renditions[0];
+        if (chosen && chosen.uri) audioPlaylistUrl = chosen.uri;
+      }
       if (bestVariant) {
-        manifestUrl = bestVariant;
-        this.finalUrl = bestVariant;
-        manifestText = (await this._fetchBuffer(manifestUrl, 15000, 0, null, signal)).toString('utf8');
+        const variantRes = await this._fetchResource(bestVariant, 15000, 0, null, signal);
         if (epoch !== this._runEpoch || signal.aborted) return;
+        manifestUrl = variantRes.finalUrl || bestVariant;
+        this.finalUrl = manifestUrl;
+        manifestText = variantRes.buffer.toString('utf8');
       }
     }
 
-    // [VERIFIED-GOLDEN: part5-hls-rfc8216-aes128-ext-x-map | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
-    // 2. Parse Media Playlist segments, fMP4 init map (#EXT-X-MAP), and AES-128 encryption keys
-    const lines = manifestText.split(/\r?\n/);
-    const segItems = [];
-    let currentKey = null;
-    let mediaSequence = 0;
-    let mediaIndex = 0;
-    let seenInitMapUrl = '';
-    const seqM = /#EXT-X-MEDIA-SEQUENCE:(\d+)/i.exec(manifestText);
-    if (seqM) mediaSequence = parseInt(seqM[1], 10);
+    // Helper: parse HLS Media Playlist (RFC 8216: EXT-X-KEY DRM guard, EXT-X-MAP, EXT-X-BYTERANGE, LIVE flag)
+    const parseMediaPlaylist = async (playlistText, baseUrl) => {
+      const pLines = playlistText.split(/\r?\n/);
+      const items = [];
+      let currentKey = null;
+      let mediaSeq = 0;
+      let mediaIdx = 0;
+      let seenInitKey = '';
+      let pendingByteRange = null;
+      const lastRangeEndByUrl = new Map();
+      const seqM = /#EXT-X-MEDIA-SEQUENCE:(\d+)/i.exec(playlistText);
+      if (seqM) mediaSeq = parseInt(seqM[1], 10);
+      const tdM = /#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)/i.exec(playlistText);
+      const targetDurationSec = tdM ? Math.max(1, parseFloat(tdM[1])) : 4;
+      const isLive = !/#EXT-X-ENDLIST\b/i.test(playlistText);
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      if (line.startsWith('#EXT-X-KEY:')) {
-        const methodM = /METHOD=([^,\s]+)/i.exec(line);
-        const uriM = /URI="([^"]+)"/i.exec(line);
-        const ivM = /IV=0x([0-9a-fA-F]+)/i.exec(line);
-        const method = methodM ? methodM[1].toUpperCase() : 'NONE';
-        if (method === 'AES-128' && uriM) {
-          const keyUrl = new URL(uriM[1], manifestUrl).toString();
+      const parseByteRangeAttr = (spec, segUrl) => {
+        const m = /^(\d+)(?:@(\d+))?$/.exec(String(spec || '').trim());
+        if (!m) return null;
+        const length = parseInt(m[1], 10);
+        const offset = m[2] !== undefined ? parseInt(m[2], 10) : (lastRangeEndByUrl.get(segUrl) || 0);
+        if (!Number.isFinite(length) || length <= 0 || !Number.isFinite(offset) || offset < 0) return null;
+        lastRangeEndByUrl.set(segUrl, offset + length);
+        return { offset, length };
+      };
+
+      for (let i = 0; i < pLines.length; i++) {
+        const line = pLines[i].trim();
+        if (!line) continue;
+        if (line.startsWith('#EXT-X-KEY:')) {
+          const methodM = /METHOD=([^,\s]+)/i.exec(line);
+          const uriM = /URI="([^"]+)"/i.exec(line);
+          const ivM = /IV=0x([0-9a-fA-F]+)/i.exec(line);
+          const kfM = /KEYFORMAT="([^"]+)"/i.exec(line);
+          const method = methodM ? methodM[1].toUpperCase() : 'NONE';
+          const keyFormat = kfM ? kfM[1].toLowerCase() : 'identity';
+          if (method === 'NONE') {
+            currentKey = null;
+            continue;
+          }
+          if (method !== 'AES-128' || (keyFormat && keyFormat !== 'identity')) {
+            throw new Error(`Luồng HLS được mã hóa DRM không hỗ trợ (${method}${keyFormat !== 'identity' ? ` / ${keyFormat}` : ''})`);
+          }
+          if (!uriM) throw new Error('Thiếu URI khóa giải mã AES-128 trong playlist HLS');
+          const keyUrl = new URL(uriM[1], baseUrl).toString();
           const keyBuf = await this._fetchBuffer(keyUrl, 15000, 0, null, signal);
-          if (epoch !== this._runEpoch || signal.aborted) return;
+          if (epoch !== this._runEpoch || signal.aborted) return null;
+          if (!keyBuf || keyBuf.length !== 16) {
+            throw new Error(`Khóa AES-128 không hợp lệ (${keyBuf ? keyBuf.length : 0} bytes)`);
+          }
           const ivHex = ivM ? ivM[1].slice(-32).padStart(32, '0') : '';
           const ivBuf = ivHex ? Buffer.from(ivHex, 'hex') : null;
           currentKey = { keyBuf, ivBuf };
-        } else {
-          currentKey = null;
+          continue;
         }
-        continue;
-      }
-      if (line.startsWith('#EXT-X-MAP:')) {
-        const mapUriM = /URI="([^"]+)"/i.exec(line);
-        if (mapUriM) {
-          const mapUrl = new URL(mapUriM[1], manifestUrl).toString();
-          if (mapUrl !== seenInitMapUrl) {
-            seenInitMapUrl = mapUrl;
-            // RFC 8216 §4.3.2.5: EXT-X-MAP does NOT increment mediaSequence, and is encrypted ONLY when explicit IV= is present
-            segItems.push({
-              index: segItems.length,
-              seq: -1,
-              isInitMap: true,
-              url: mapUrl,
-              key: (currentKey && currentKey.ivBuf) ? currentKey : null
-            });
+        if (line.startsWith('#EXT-X-BYTERANGE:')) {
+          pendingByteRange = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+          continue;
+        }
+        if (line.startsWith('#EXT-X-MAP:')) {
+          const mapUriM = /URI="([^"]+)"/i.exec(line);
+          const mapBrM = /BYTERANGE="([^"]+)"/i.exec(line);
+          if (mapUriM) {
+            const mapUrl = new URL(mapUriM[1], baseUrl).toString();
+            const mapRange = mapBrM ? parseByteRangeAttr(mapBrM[1], mapUrl) : null;
+            const dedupKey = `${mapUrl}#${mapRange ? `${mapRange.offset}:${mapRange.length}` : 'full'}`;
+            if (dedupKey !== seenInitKey) {
+              seenInitKey = dedupKey;
+              items.push({
+                index: items.length,
+                seq: -1,
+                isInitMap: true,
+                url: mapUrl,
+                byteRange: mapRange,
+                key: (currentKey && currentKey.ivBuf) ? currentKey : null
+              });
+            }
           }
+          continue;
         }
-        continue;
+        if (line.startsWith('#')) continue;
+        const segUrl = new URL(line, baseUrl).toString();
+        const byteRange = pendingByteRange ? parseByteRangeAttr(pendingByteRange, segUrl) : null;
+        pendingByteRange = null;
+        items.push({
+          index: items.length,
+          seq: mediaSeq + mediaIdx,
+          isInitMap: false,
+          url: segUrl,
+          byteRange,
+          key: currentKey
+        });
+        mediaIdx++;
       }
-      if (line.startsWith('#')) continue;
-      segItems.push({
-        index: segItems.length,
-        seq: mediaSequence + mediaIndex,
-        isInitMap: false,
-        url: new URL(line, manifestUrl).toString(),
-        key: currentKey
-      });
-      mediaIndex++;
-    }
+      return { items, isLive, targetDurationSec, mediaSeq };
+    };
+
+    const parsedVideo = await parseMediaPlaylist(manifestText, manifestUrl);
+    if (!parsedVideo || epoch !== this._runEpoch || signal.aborted) return;
+    const segItems = parsedVideo.items;
 
     if (segItems.length === 0) {
       throw new Error('HLS playlist contains no downloadable media segments');
@@ -1748,7 +1919,10 @@ class DownloadJob extends EventEmitter {
       RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
     }
     this.fileName = path.basename(this.filePath);
-    const rawTsPath = `${this.filePath}.hls.tmp`;
+    const rawTsPath = `${this.filePath}.hls.part`;
+    const hlsJournalPath = `${this.filePath}.hls.hyper.json`;
+    const rawAudioPath = `${this.filePath}.hls.audio.part`;
+    const audioJournalPath = `${this.filePath}.hls.audio.hyper.json`;
 
     if (epoch !== this._runEpoch || signal.aborted) {
       this._releaseReservedPath();
@@ -1764,31 +1938,7 @@ class DownloadJob extends EventEmitter {
     this.downloadedBytes = 0;
     this.totalBytes = 0;
 
-    const rawSegments = segItems.map((it, idx) => ({
-      id: idx,
-      start: idx * 100,
-      current: idx * 100,
-      end: idx * 100 + 99,
-      status: 'pending',
-      speedBps: 0,
-      ip: '',
-      retries: 0,
-      bytesInWindow: 0
-    }));
-    const updateHlsProgress = () => {
-      this.segments = summarizeSegments(rawSegments, 64, 0);
-    };
-    updateHlsProgress();
-    this.emit('update', this.toJSON());
-
-    const outHandle = await fsp.open(rawTsPath, 'w');
-    const reorderBuffer = new Map();
-    let nextWriteIndex = 0;
-    let completedCount = 0;
-    let cursor = 0;
-    let fatalErr = null;
-    const concurrency = Math.min(this.maxConnections || 64, 64, segItems.length);
-
+    const MAX_HLS_REORDER_BYTES = 64 * 1024 * 1024; // 64 MiB byte-budget backpressure (P1-01/P1-02)
     const decryptIfNeeded = (buf, item) => {
       if (!item.key || !item.key.keyBuf || item.key.keyBuf.length !== 16) return buf;
       let iv = item.key.ivBuf;
@@ -1800,24 +1950,180 @@ class DownloadJob extends EventEmitter {
       return Buffer.concat([decipher.update(buf), decipher.final()]);
     };
 
-    let flushChain = Promise.resolve();
-    const flushOrderedChunks = () => {
-      flushChain = flushChain.then(async () => {
-        if (fatalErr) return;
-        while (reorderBuffer.has(nextWriteIndex)) {
-          const chunk = reorderBuffer.get(nextWriteIndex);
-          reorderBuffer.delete(nextWriteIndex);
-          try {
-            await outHandle.write(chunk);
-          } catch (writeErr) {
-            fatalErr = writeErr;
-            try { ac.abort(); } catch {}
-            return;
+    const saveHlsJournal = async (jPath, payload) => {
+      const tmp = `${jPath}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(payload), 'utf8');
+      await this._atomicRenameWithRetry(tmp, jPath);
+    };
+
+    const downloadTrack = async (trackItems, partPath, jPath, trackPlaylistUrl, trackConcurrency, isPrimary, initialIsLive, initialTargetDur) => {
+      let nextWriteIndex = 0;
+      let bytesWritten = 0;
+      if (!initialIsLive && fs.existsSync(partPath) && fs.existsSync(jPath)) {
+        try {
+          const j = JSON.parse(await fsp.readFile(jPath, 'utf8'));
+          const st = await fsp.stat(partPath).catch(() => null);
+          if (j && j.videoPlaylistUrl === trackPlaylistUrl && st && j.bytesWritten >= 0 && j.bytesWritten <= st.size &&
+              j.nextFlushIdx >= 0 && j.nextFlushIdx <= trackItems.length) {
+            nextWriteIndex = j.nextFlushIdx;
+            bytesWritten = j.bytesWritten;
+            await fsp.truncate(partPath, bytesWritten);
           }
-          nextWriteIndex++;
+        } catch {}
+      }
+
+      const rawSegments = trackItems.map((it, idx) => ({
+        id: idx,
+        start: idx * 100,
+        current: idx < nextWriteIndex ? idx * 100 + 100 : idx * 100,
+        end: idx * 100 + 99,
+        status: idx < nextWriteIndex ? 'completed' : 'pending',
+        speedBps: 0,
+        ip: '',
+        retries: 0,
+        bytesInWindow: 0
+      }));
+      if (isPrimary) {
+        this.segments = summarizeSegments(rawSegments, 64, 0);
+        this.downloadedBytes += bytesWritten;
+        this.emit('update', this.toJSON());
+      }
+
+      const outHandle = await fsp.open(partPath, bytesWritten > 0 ? 'r+' : 'w');
+      const reorderBuffer = new Map();
+      let reorderBytes = 0;
+      let completedCount = nextWriteIndex;
+      let cursor = nextWriteIndex;
+      let fatalErr = null;
+      let lastSyncAt = Date.now();
+      let liveEnded = !initialIsLive;
+      const seenLiveSeqs = new Set(trackItems.map(it => it.seq).filter(s => s >= 0));
+      let flushChain = Promise.resolve();
+
+      const flushOrderedChunks = (forceSync = false) => {
+        flushChain = flushChain.then(async () => {
+          if (fatalErr) return;
+          let flushedAny = false;
+          while (reorderBuffer.has(nextWriteIndex)) {
+            const chunk = reorderBuffer.get(nextWriteIndex);
+            reorderBuffer.delete(nextWriteIndex);
+            reorderBytes -= chunk.length;
+            try {
+              let off = 0;
+              while (off < chunk.length) {
+                const { bytesWritten: bw } = await outHandle.write(chunk, off, chunk.length - off, bytesWritten + off);
+                if (bw <= 0) throw new Error('Short write on HLS .part file');
+                off += bw;
+              }
+              bytesWritten += chunk.length;
+              flushedAny = true;
+            } catch (writeErr) {
+              fatalErr = writeErr;
+              try { ac.abort(); } catch {}
+              return;
+            }
+            nextWriteIndex++;
+          }
+          const now = Date.now();
+          if ((flushedAny && now - lastSyncAt >= 15000) || forceSync) {
+            await outHandle.datasync().catch(() => {});
+            lastSyncAt = now;
+            if (!initialIsLive) {
+              await saveHlsJournal(jPath, {
+                manifestUrl: this.url,
+                videoPlaylistUrl: trackPlaylistUrl,
+                nextFlushIdx: nextWriteIndex,
+                bytesWritten,
+                totalSegments: trackItems.length
+              }).catch(() => {});
+            }
+          }
+        });
+        return flushChain;
+      };
+
+      const fetchAndStore = async (idx) => {
+        const item = trackItems[idx];
+        const segState = rawSegments[idx];
+        if (segState) segState.status = 'downloading';
+        // 64 MiB byte-budget backpressure (never stall nextWriteIndex itself!)
+        while (idx !== nextWriteIndex && reorderBytes >= MAX_HLS_REORDER_BYTES &&
+               !fatalErr && !signal.aborted && this.status === 'downloading') {
+          await new Promise(r => setTimeout(r, 35));
         }
-      });
-      return flushChain;
+        let success = false;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
+          try {
+            const rawBuf = await this._fetchBuffer(item.url, 15000, 0, null, signal, item.byteRange || null);
+            const plainBuf = decryptIfNeeded(rawBuf, item);
+            reorderBuffer.set(idx, plainBuf);
+            reorderBytes += plainBuf.length;
+            await flushOrderedChunks(false);
+            if (fatalErr) break;
+            this.downloadedBytes += plainBuf.length;
+            completedCount++;
+            if (segState) {
+              segState.current = segState.end + 1;
+              segState.status = 'completed';
+            }
+            success = true;
+            break;
+          } catch (e) {
+            if (signal.aborted || epoch !== this._runEpoch) break;
+            if (attempt === 5) fatalErr = e;
+            else await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+          }
+        }
+        if (!success && !fatalErr && !signal.aborted && epoch === this._runEpoch) {
+          fatalErr = new Error(`Failed HLS segment #${idx}`);
+        }
+      };
+
+      try {
+        if (initialIsLive) {
+          // Live HLS sliding-window recording (P0-06)
+          this._hlsLiveStop = false;
+          while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
+            while (cursor < trackItems.length && !fatalErr && !signal.aborted && this.status === 'downloading') {
+              await fetchAndStore(cursor++);
+            }
+            if (liveEnded || this._hlsLiveStop || fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
+            await new Promise(r => setTimeout(r, Math.max(1000, Math.round(initialTargetDur * 500))));
+            if (this._hlsLiveStop || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
+            const pollRes = await this._fetchResource(trackPlaylistUrl, 15000, 0, null, signal);
+            const polled = await parseMediaPlaylist(pollRes.buffer.toString('utf8'), pollRes.finalUrl || trackPlaylistUrl);
+            if (!polled) break;
+            if (!polled.isLive) liveEnded = true;
+            for (const cand of polled.items) {
+              if (cand.isInitMap) continue;
+              if (!seenLiveSeqs.has(cand.seq)) {
+                seenLiveSeqs.add(cand.seq);
+                const newIdx = trackItems.length;
+                trackItems.push({ ...cand, index: newIdx });
+                rawSegments.push({ id: newIdx, start: newIdx * 100, current: newIdx * 100, end: newIdx * 100 + 99, status: 'pending', speedBps: 0, ip: '', retries: 0, bytesInWindow: 0 });
+              }
+            }
+          }
+        } else {
+          const concurrency = Math.max(1, Math.min(trackConcurrency, trackItems.length - nextWriteIndex || 1));
+          const workers = Array.from({ length: concurrency }, async () => {
+            while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
+              const idx = cursor++;
+              if (idx >= trackItems.length) break;
+              await fetchAndStore(idx);
+            }
+          });
+          await Promise.all(workers);
+        }
+        await flushOrderedChunks(true);
+      } finally {
+        reorderBuffer.clear();
+        await outHandle.close().catch(() => {});
+      }
+
+      if (fatalErr) throw fatalErr;
+      return { bytesWritten, completedCount, totalSegments: trackItems.length, rawSegments };
     };
 
     const hlsSpeedTimer = setInterval(() => {
@@ -1829,92 +2135,72 @@ class DownloadJob extends EventEmitter {
       if (this.currentSpeedBps > this.peakSpeedBps) this.peakSpeedBps = this.currentSpeedBps;
       this._lastTickTime = now;
       this._lastTickBytes = this.downloadedBytes;
-      if (completedCount > 0) {
-        const avgSegSize = this.downloadedBytes / completedCount;
-        this.totalBytes = Math.round(avgSegSize * segItems.length);
-        if (this.currentSpeedBps > 0) {
-          this.etaSeconds = Math.ceil(Math.max(0, this.totalBytes - this.downloadedBytes) / this.currentSpeedBps);
-        }
+      if (this.currentSpeedBps > 0 && this.totalBytes > 0) {
+        this.etaSeconds = Math.ceil(Math.max(0, this.totalBytes - this.downloadedBytes) / this.currentSpeedBps);
       }
-      updateHlsProgress();
       this.emit('update', this.toJSON());
     }, 500);
 
     try {
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
-          const idx = cursor++;
-          if (idx >= segItems.length) break;
-          const item = segItems[idx];
-          const segState = rawSegments[idx];
-          segState.status = 'downloading';
-
-          // Backpressure guard: if out-of-order buffer holds > 96 segments, pause worker briefly
-          while (idx - nextWriteIndex > 96 && !fatalErr && !signal.aborted && this.status === 'downloading') {
-            await new Promise(r => setTimeout(r, 40));
-          }
-
-          let success = false;
-          for (let attempt = 0; attempt < 6; attempt++) {
-            if (fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
-            try {
-              const rawBuf = await this._fetchBuffer(item.url, 15000, 0, null, signal);
-              const plainBuf = decryptIfNeeded(rawBuf, item);
-              reorderBuffer.set(idx, plainBuf);
-              await flushOrderedChunks();
-              if (fatalErr) break;
-              this.downloadedBytes += plainBuf.length;
-              completedCount++;
-              segState.current = segState.end + 1;
-              segState.status = 'completed';
-              success = true;
-              break;
-            } catch (e) {
-              if (signal.aborted || epoch !== this._runEpoch) break;
-              if (attempt === 5) fatalErr = e;
-              else await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
-            }
-          }
-          if (!success && !fatalErr && !signal.aborted && epoch === this._runEpoch) {
-            fatalErr = new Error(`Failed HLS segment #${idx}`);
-          }
+      const parentBudget = Math.max(2, Math.min(64, this.connectionBudget || this.maxConnections || 32));
+      if (audioPlaylistUrl && !parsedVideo.isLive) {
+        const audioRes = await this._fetchResource(audioPlaylistUrl, 15000, 0, null, signal);
+        const parsedAudio = await parseMediaPlaylist(audioRes.buffer.toString('utf8'), audioRes.finalUrl || audioPlaylistUrl);
+        if (parsedAudio && parsedAudio.items.length > 0) {
+          const vConns = Math.max(1, Math.round(parentBudget * 0.75));
+          const aConns = Math.max(1, parentBudget - vConns);
+          const [vResult] = await Promise.all([
+            downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, vConns, true, false, parsedVideo.targetDurationSec),
+            downloadTrack(parsedAudio.items, rawAudioPath, audioJournalPath, audioRes.finalUrl || audioPlaylistUrl, aConns, false, false, parsedAudio.targetDurationSec)
+          ]);
+          this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
+        } else {
+          audioPlaylistUrl = '';
+          const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, parentBudget, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
+          this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
         }
-      });
-
-      await Promise.all(workers);
-      await flushOrderedChunks();
+      } else {
+        const vResult = await downloadTrack(segItems, rawTsPath, hlsJournalPath, manifestUrl, parentBudget, true, parsedVideo.isLive, parsedVideo.targetDurationSec);
+        this.segments = summarizeSegments(vResult.rawSegments, 64, 0);
+      }
     } finally {
       clearInterval(hlsSpeedTimer);
-      reorderBuffer.clear();
       if (this._hlsAbortController === ac) this._hlsAbortController = null;
-      await outHandle.close().catch(() => {});
     }
 
     if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') {
-      await fsp.unlink(rawTsPath).catch(() => {});
+      // P0-07: Keep .hls.part + .hls.hyper.json on pause for lossless segment-level resume!
       this._releaseReservedPath();
       return;
     }
-    if (fatalErr) {
-      await fsp.unlink(rawTsPath).catch(() => {});
-      this._releaseReservedPath();
-      throw fatalErr;
-    }
 
-    // 3. Remux concatenated TS/fMP4 stream into clean MP4 container via FFmpeg -c copy if targeting .mp4
+    // 3. Atomic FFmpeg remux into temporary file; verify exitCode === 0 AND size > 0 (P0-02)
     const ffmpeg = findBinary('ffmpeg.exe');
-    if (ffmpeg && this.filePath.toLowerCase().endsWith('.mp4')) {
+    const tmpMuxPath = `${this.filePath}.mux.tmp.mp4`;
+    const hasDetachedAudio = Boolean(audioPlaylistUrl && fs.existsSync(rawAudioPath));
+    const isMp4Target = this.filePath.toLowerCase().endsWith('.mp4');
+
+    if (ffmpeg && (isMp4Target || hasDetachedAudio)) {
       this.status = 'muxing';
       this.currentSpeedBps = 0;
       this.emit('update', this.toJSON());
-      const muxedOk = await new Promise((resolve) => {
+      const ffArgs = hasDetachedAudio
+        ? ['-y', '-loglevel', 'error', '-i', rawTsPath, '-i', rawAudioPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', tmpMuxPath]
+        : ['-y', '-loglevel', 'error', '-i', rawTsPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', tmpMuxPath];
+      const muxOk = await new Promise((resolve) => {
         try {
-          const child = execFile(ffmpeg, ['-y', '-loglevel', 'error', '-i', rawTsPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', this.filePath], {
+          const child = execFile(ffmpeg, ffArgs, {
             maxBuffer: 16 * 1024 * 1024,
-            timeout: 120000
+            timeout: 180000
           }, (err) => {
             if (this._ytProc === child) this._ytProc = null;
-            resolve(!err && fs.existsSync(this.filePath));
+            if (err) return resolve(false);
+            try {
+              const st = fs.statSync(tmpMuxPath);
+              resolve(st.size > 0);
+            } catch {
+              resolve(false);
+            }
           });
           this._ytProc = child;
         } catch {
@@ -1922,26 +2208,46 @@ class DownloadJob extends EventEmitter {
         }
       });
       if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') {
-        await fsp.unlink(rawTsPath).catch(() => {});
+        await fsp.unlink(tmpMuxPath).catch(() => {});
         this._releaseReservedPath();
         return;
       }
-      if (muxedOk) {
-        await fsp.unlink(rawTsPath).catch(() => {});
-      } else {
-        await fsp.rename(rawTsPath, this.filePath).catch(() => {});
+      if (!muxOk) {
+        await fsp.unlink(tmpMuxPath).catch(() => {});
+        this._releaseReservedPath();
+        throw new Error('FFmpeg ghép luồng HLS thất bại (giữ lại tệp tạm để thử lại)');
       }
+      await this._atomicRenameWithRetry(tmpMuxPath, this.filePath);
+    } else if (!hasDetachedAudio && !isMp4Target) {
+      const partStat = await fsp.stat(rawTsPath).catch(() => null);
+      if (!partStat || partStat.size <= 0) {
+        this._releaseReservedPath();
+        throw new Error('Luồng HLS đầu ra bị trống (0 bytes)');
+      }
+      await this._atomicRenameWithRetry(rawTsPath, this.filePath);
+    } else if (!hasDetachedAudio && this._isValidMpegTsSync(rawTsPath)) {
+      // Only fallback to raw .ts when FFmpeg unavailable AND content is verified MPEG-TS (0x47 sync byte)
+      if (isMp4Target) {
+        this.filePath = this.filePath.replace(/\.mp4$/i, '.ts');
+        this.fileName = path.basename(this.filePath);
+      }
+      await this._atomicRenameWithRetry(rawTsPath, this.filePath);
     } else {
-      await fsp.rename(rawTsPath, this.filePath).catch(() => {});
+      this._releaseReservedPath();
+      throw new Error('Thiếu FFmpeg hoặc luồng HLS không phải định dạng MPEG-TS hợp lệ');
     }
-    // [/VERIFIED-GOLDEN]
+
+    for (const p of [rawTsPath, hlsJournalPath, rawAudioPath, audioJournalPath, tmpMuxPath]) {
+      if (p !== this.filePath) await fsp.unlink(p).catch(() => {});
+    }
 
     const st = await fsp.stat(this.filePath).catch(() => null);
-    if (st) {
-      this.totalBytes = st.size;
-      this.downloadedBytes = st.size;
+    if (!st || st.size <= 0) {
+      this._releaseReservedPath();
+      throw new Error('Tệp HLS đầu ra bị trống (0 bytes)');
     }
-    updateHlsProgress();
+    this.totalBytes = st.size;
+    this.downloadedBytes = st.size;
     this._releaseReservedPath();
     this.status = 'completed';
     this.endTime = Date.now();
@@ -2001,14 +2307,23 @@ class DownloadJob extends EventEmitter {
     const formatSelector = YT_QUALITY_FORMATS[this.videoQuality] || YT_QUALITY_FORMATS.best;
 
     const info = await new Promise((resolve, reject) => {
-      const child = execFile(ytdlp, ['--no-warnings', '--no-playlist', '-f', formatSelector, '--dump-single-json', this.url], {
+      const ytArgs = ['--no-warnings', '--no-playlist'];
+      if (this.proxyUrl) ytArgs.push('--proxy', this.proxyUrl);
+      ytArgs.push('-f', formatSelector, '--dump-single-json', this.url);
+      const child = execFile(ytdlp, ytArgs, {
         maxBuffer: 32 * 1024 * 1024
       }, (err, stdout, stderr) => {
         if (this._ytProc === child) this._ytProc = null;
         if (this._ytRunToken !== runToken || this.status === 'paused' || this.status === 'canceled') {
           return resolve(null);
         }
-        if (err) return reject(new Error(stderr || err.message));
+        if (err) {
+          const msg = String(stderr || err.message || '');
+          if (/\bdrm\b/i.test(msg)) {
+            return reject(new Error('Luồng video này được mã hóa DRM (Widevine/PlayReady), không thể tải trực tiếp'));
+          }
+          return reject(new Error(msg));
+        }
         try {
           resolve(JSON.parse(stdout));
         } catch (e) {
@@ -2020,6 +2335,9 @@ class DownloadJob extends EventEmitter {
 
     if (!info || this._ytRunToken !== runToken || this.status === 'paused' || this.status === 'canceled') {
       return;
+    }
+    if (info.drm || (Array.isArray(info.formats) && info.formats.length > 0 && info.formats.every(f => f.has_drm))) {
+      throw new Error('Luồng video này được mã hóa DRM (Widevine/PlayReady), không thể tải trực tiếp');
     }
 
     const formats = Array.isArray(info.requested_formats) && info.requested_formats.length > 0
@@ -2095,11 +2413,14 @@ class DownloadJob extends EventEmitter {
     this._ytUrlResolvedAt = Date.now();
     if (this.filePath) RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
 
-    // Dual Parallel 64-Thread Engine for Video Track + Audio Track -> Fast FFmpeg Copy Mux
+    // Dual Parallel Engine for Video Track + Audio Track -> Strict Parent Budget Split (P1-08) + Per-Format Headers (P1-09)
     const vTrack = formats[0];
     const aTrack = formats[1];
     const vTempPath = `${this.filePath}.video.tmp`;
     const aTempPath = `${this.filePath}.audio.tmp`;
+    const parentBudget = Math.max(2, Math.min(128, this.connectionBudget || this.maxConnections || 16));
+    const vMax = Math.max(1, Math.round(parentBudget * 0.75));
+    const aMax = Math.max(1, parentBudget - vMax);
 
     const vJob = new DownloadJob({
       url: vTrack.url,
@@ -2108,8 +2429,10 @@ class DownloadJob extends EventEmitter {
       filePath: vTempPath,
       _skipUniqueResolve: true,
       _keepStateOnComplete: true,
+      headers: { ...(this.headers || {}), ...(vTrack.http_headers || {}) },
       allowInsecureTls: this.allowInsecureTls,
-      maxConnections: Math.max(16, Math.floor(this.maxConnections * 0.75))
+      proxyUrl: this.proxyUrl || '',
+      maxConnections: vMax
     });
     const aJob = new DownloadJob({
       url: aTrack.url,
@@ -2118,8 +2441,10 @@ class DownloadJob extends EventEmitter {
       filePath: aTempPath,
       _skipUniqueResolve: true,
       _keepStateOnComplete: true,
+      headers: { ...(this.headers || {}), ...(aTrack.http_headers || {}) },
       allowInsecureTls: this.allowInsecureTls,
-      maxConnections: Math.max(8, Math.floor(this.maxConnections * 0.25))
+      proxyUrl: this.proxyUrl || '',
+      maxConnections: aMax
     });
 
     this._ytSubJobs = [vJob, aJob];
@@ -2218,10 +2543,11 @@ class DownloadJob extends EventEmitter {
       '-c:a', 'copy'
     ];
     // For <= 2 GB MP4, relocate moov atom for instant web playback; skip 2nd pass on > 2 GB files to avoid 2x SSD rewrite
+    const tmpMuxOut = `${this.filePath}.mux.tmp.mp4`;
     if (totalMuxBytes > 0 && totalMuxBytes <= 2 * 1024 * 1024 * 1024) {
       ffArgs.push('-movflags', '+faststart');
     }
-    ffArgs.push(this.filePath);
+    ffArgs.push(tmpMuxOut);
 
     await new Promise((resolve, reject) => {
       if (this._ytRunToken !== runToken || this.status === 'canceled') return resolve();
@@ -2229,14 +2555,22 @@ class DownloadJob extends EventEmitter {
         if (this._ytProc === child) this._ytProc = null;
         if (this._ytRunToken !== runToken || this.status === 'canceled') return resolve();
         if (err) return reject(new Error(`FFmpeg mux error: ${stderr || err.message}`));
+        try {
+          const st = fs.statSync(tmpMuxOut);
+          if (st.size <= 0) return reject(new Error('FFmpeg mux produced 0-byte file'));
+        } catch (stErr) {
+          return reject(new Error(`FFmpeg mux output missing: ${stErr.message}`));
+        }
         resolve();
       });
       this._ytProc = child;
     });
 
     if (this._ytRunToken !== runToken || this.status === 'canceled') {
+      await fsp.unlink(tmpMuxOut).catch(() => {});
       return;
     }
+    await this._atomicRenameWithRetry(tmpMuxOut, this.filePath);
 
     this._ytSubJobs = [];
     for (const p of [vJob.filePath, `${vJob.filePath}.hyper.json`, aJob.filePath, `${aJob.filePath}.hyper.json`]) {
@@ -2450,9 +2784,17 @@ class DownloadJob extends EventEmitter {
       this.stateFilePath,
       baseFile ? `${baseFile}.hyper.json` : '',
       baseFile ? `${baseFile}.hyper.json.tmp` : '',
+      baseFile ? `${baseFile}.hyper.json.bak` : '',
       baseFile ? `${baseFile}.hls.tmp` : '',
+      baseFile ? `${baseFile}.hls.part` : '',
+      baseFile ? `${baseFile}.hls.hyper.json` : '',
+      baseFile ? `${baseFile}.hls.audio.part` : '',
+      baseFile ? `${baseFile}.hls.audio.hyper.json` : '',
+      baseFile ? `${baseFile}.mux.tmp.mp4` : '',
       baseFile ? `${baseFile}.video.tmp.hyper.json` : '',
-      baseFile ? `${baseFile}.audio.tmp.hyper.json` : ''
+      baseFile ? `${baseFile}.video.tmp.hyper.json.bak` : '',
+      baseFile ? `${baseFile}.audio.tmp.hyper.json` : '',
+      baseFile ? `${baseFile}.audio.tmp.hyper.json.bak` : ''
     ].filter(Boolean);
 
     if (deleteFile) {
@@ -2500,6 +2842,9 @@ class DownloadJob extends EventEmitter {
   }
 
   async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null, rateRetryCount = 0, epoch = this._runEpoch, signal) {
+    if (this.proxyUrl) {
+      throw new Error('Chế độ Proxy không hỗ trợ probe JS trực tiếp (tránh lộ IP gốc); vui lòng dùng Native Go Turbo hoặc tắt Proxy');
+    }
     if (redirectCount > 10) throw new Error('Too many redirects');
     if (signal?.aborted || epoch !== this._runEpoch || this.status === 'canceled') {
       throw new Error('Probe aborted');
@@ -3855,17 +4200,26 @@ class DownloadJob extends EventEmitter {
       this.effectiveMaxConnections = Math.max(1, Math.floor(Math.min(cap, this.effectiveMaxConnections) * 0.75));
       this.connectionReason = 'disk-backpressure';
       sample.baseline = 0;
+      this._autoPlateauCount = 0;
       sample.hold = now + 3000;
       return;
     }
-    if (rate <= 0 || now < sample.hold) return;
+    // G1: RTT-aware post-scale warmup prevents premature plateau rollback before new TCP/TLS sockets ramp up
+    if (rate <= 0 || now < sample.hold || now < (this._autoWarmupUntil || 0)) return;
     if (sample.baseline > 0 && rate <= sample.baseline * 1.08) {
-      this.effectiveMaxConnections = Math.min(cap, sample.previous);
+      this._autoPlateauCount = (this._autoPlateauCount || 0) + 1;
+      if (this._autoPlateauCount < 2) return; // Require 2 consecutive post-warmup windows to confirm plateau
+      this.effectiveMaxConnections = Math.min(cap, Math.max(1, sample.previous));
       this.connectionReason = 'throughput-plateau';
       sample.baseline = 0;
-      sample.hold = now + 12000;
+      this._autoPlateauCount = 0;
+      const holdMs = Math.min(30000, this._autoHoldMs || 4000);
+      sample.hold = now + holdMs;
+      this._autoHoldMs = Math.min(30000, holdMs * 2);
       return;
     }
+    this._autoPlateauCount = 0;
+    this._autoHoldMs = 4000;
     const count = Math.min(cap, this.effectiveMaxConnections);
     if (sample.baseline > 0 && this.activeWorkers.size >= count && cap === this._targetMaxConnections) {
       this._autoVerifiedConnections = count;
@@ -3878,7 +4232,12 @@ class DownloadJob extends EventEmitter {
     const strongScaling = sample.baseline > 0 && rate >= sample.baseline * 1.5 && count <= 32 && this.activeWorkers.size >= count;
     sample.baseline = rate;
     sample.previous = count;
-    this.effectiveMaxConnections = Math.min(cap, strongScaling ? count * 3 : count < 32 ? count * 2 : count + Math.ceil(count / 2));
+    const next = Math.min(cap, strongScaling ? count * 3 : count < 32 ? count * 2 : count + Math.ceil(count / 2));
+    if (next > count) {
+      const warmupMs = Math.max(1000, Math.min(2500, Math.round((this._measuredRttMs || 400) * 3)));
+      this._autoWarmupUntil = now + warmupMs;
+    }
+    this.effectiveMaxConnections = next;
     this.connectionReason = strongScaling ? 'parallel-scaling' : 'measuring';
   }
 
@@ -4069,11 +4428,12 @@ class DownloadJob extends EventEmitter {
       this.emit('update', this.toJSON());
     }, 500);
 
+    // G2: Coarse 15s durable FlushFileBuffers/journal checkpoint (mandatory flush still runs on pause/complete/shutdown)
     this._stateTimer = setInterval(() => {
       if (this.status === 'downloading') {
-        this._saveStateJournal().catch(() => {});
+        this._saveStateJournal(false).catch(() => {});
       }
-    }, 1500);
+    }, 15000);
   }
 
   _stopTelemetryLoop() {
@@ -4159,8 +4519,10 @@ class DownloadJob extends EventEmitter {
         };
         await fsp.writeFile(this.stateFilePath, JSON.stringify(payload), 'utf8').catch(() => {});
       }
-    } else if (this.stateFilePath && fs.existsSync(this.stateFilePath)) {
+    } else if (this.stateFilePath) {
       await fsp.unlink(this.stateFilePath).catch(() => {});
+      await fsp.unlink(`${this.stateFilePath}.bak`).catch(() => {});
+      await fsp.unlink(`${this.stateFilePath}.tmp`).catch(() => {});
     }
     if (this.filePath) {
       const key = this.filePath.toLowerCase();
@@ -4266,20 +4628,28 @@ class DownloadJob extends EventEmitter {
           })
         };
         const jsonStr = this.segments.length > 128 ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+        const now = Date.now();
         // Sync payload file AFTER snapshotting committed offsets; abort journal publish if payload sync fails!
-        if (this.fileHandle) {
+        // During periodic saves (!force), skip heavy FlushFileBuffers if last sync was < 15s ago.
+        if (this.fileHandle && (force || (now - (this._lastDatasyncAt || 0) >= 15000))) {
           try {
             await this.fileHandle.datasync();
+            this._lastDatasyncAt = Date.now();
           } catch {
             return;
           }
         }
+        // P0-09: Crash-safe 2-generation atomic journal write (.tmp -> backup .bak -> rename over live); NEVER overwrite directly!
         const tmpPath = `${this.stateFilePath}.tmp`;
+        const bakPath = `${this.stateFilePath}.bak`;
         try {
           await fsp.writeFile(tmpPath, jsonStr, 'utf8');
-          await fsp.rename(tmpPath, this.stateFilePath);
+          if (fs.existsSync(this.stateFilePath)) {
+            await fsp.copyFile(this.stateFilePath, bakPath).catch(() => {});
+          }
+          await this._atomicRenameWithRetry(tmpPath, this.stateFilePath, 6);
         } catch {
-          await fsp.writeFile(this.stateFilePath, jsonStr, 'utf8').catch(() => {});
+          await fsp.unlink(tmpPath).catch(() => {});
         }
       } finally {
         this._savingState = false;
@@ -4300,7 +4670,7 @@ class DownloadJob extends EventEmitter {
     if (!fs.existsSync(this.filePath)) {
       return false;
     }
-    const candidates = [this.stateFilePath, `${this.stateFilePath}.tmp`].filter(p => p && fs.existsSync(p));
+    const candidates = [this.stateFilePath, `${this.stateFilePath}.bak`, `${this.stateFilePath}.tmp`].filter(p => p && fs.existsSync(p));
     for (const targetPath of candidates) {
       try {
         const raw = await fsp.readFile(targetPath, 'utf8');
@@ -4315,8 +4685,9 @@ class DownloadJob extends EventEmitter {
         if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
         if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
         if (data.probeTotalBytes > 0) this.probeTotalBytes = data.probeTotalBytes;
-        if (this.etag && data.etag && data.etag !== this.etag) return false;
-        if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
+        // P1-11: Strict validator check — reject weak ETags or mismatched validators when resuming partial bytes
+        if (this.etag && data.etag && (this.etag !== data.etag || /^W\//i.test(this.etag) || /^W\//i.test(data.etag))) return false;
+        if (this.lastModified && data.lastModified && this.lastModified !== data.lastModified) return false;
 
         // Strict symmetric geometry check matching Go Native (unique IDs, contiguous [0..totalBytes-1], committed <= fileSize)
         const fileStat = await fsp.stat(this.filePath).catch(() => null);
