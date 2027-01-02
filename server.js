@@ -33,6 +33,7 @@ const TOKEN_FILE = process.env.DUYTAI_TOKEN_FILE || path.join(DATA_DIR, 'auth.to
 const ERROR_LOG_FILE = path.join(DATA_DIR, 'server-error.log');
 const AUTH_TOKEN = (process.env.DUYTAI_API_TOKEN && process.env.DUYTAI_API_TOKEN.trim()) || crypto.randomBytes(32).toString('hex');
 const TRUSTED_CHROME_EXT_ORIGIN = 'chrome-extension://knpgakkbngbpcijjehpjflnflccdlaon';
+const TRUSTED_FIREFOX_EXT_ORIGIN = (process.env.DUYTAI_FIREFOX_EXT_ORIGIN || '').trim().toLowerCase();
 
 const jobs = new Map();
 const resumeAfterRestart = new Set();
@@ -1099,10 +1100,12 @@ function isTrustedHostHeader(hostHdr) {
 
 function isTrustedOrigin(origin) {
   if (!origin) return true;
+  if (origin === 'null') return false;
   const exactWeb = new RegExp(`^https?://(?:127\\.0\\.0\\.1|localhost):${PORT}$`, 'i');
+  const low = origin.toLowerCase();
   return exactWeb.test(origin) ||
-    origin.toLowerCase() === TRUSTED_CHROME_EXT_ORIGIN ||
-    /^moz-extension:\/\/[a-z0-9-]+$/i.test(origin);
+    low === TRUSTED_CHROME_EXT_ORIGIN ||
+    (Boolean(TRUSTED_FIREFOX_EXT_ORIGIN) && low === TRUSTED_FIREFOX_EXT_ORIGIN);
 }
 
 function timingSafeTokenEqual(provided) {
@@ -1157,7 +1160,7 @@ const server = http.createServer(async (req, res) => {
   if (origin && !isTrustedOrigin(origin)) {
     return sendJson(res, 403, { error: 'Untrusted origin rejected by Duytai Security Guard' }, req);
   }
-  if (secFetchSite === 'cross-site' && (!origin || (!origin.startsWith('chrome-extension://') && !origin.startsWith('moz-extension://')))) {
+  if (secFetchSite === 'cross-site' && (!origin || (origin.toLowerCase() !== TRUSTED_CHROME_EXT_ORIGIN && (!TRUSTED_FIREFOX_EXT_ORIGIN || origin.toLowerCase() !== TRUSTED_FIREFOX_EXT_ORIGIN)))) {
     return sendJson(res, 403, { error: 'Cross-site request rejected' }, req);
   }
   if (req.method === 'OPTIONS') {

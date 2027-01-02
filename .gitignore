@@ -32,3 +32,5 @@ history.json
 *.jks
 *.keystore
 duytai-release.jks.b64
+keystore/
+keystore.properties

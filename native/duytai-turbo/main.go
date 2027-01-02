@@ -280,6 +280,10 @@ func (tb *tokenBucket) Wait(ctx context.Context, n int) error {
 		tb.lastTime = now
 	}
 	tb.tokens -= float64(n)
+	minFloor := -float64(bps) * 2.0
+	if tb.tokens < minFloor {
+		tb.tokens = minFloor
+	}
 	if tb.tokens >= 0 {
 		tb.mu.Unlock()
 		return nil
@@ -288,7 +292,6 @@ func (tb *tokenBucket) Wait(ctx context.Context, n int) error {
 	if waitSec > 2.0 {
 		// Cap single sleep to 2s so dynamic limit raises or pause react promptly.
 		waitSec = 2.0
-		tb.tokens = -float64(bps) * 2.0
 	}
 	tb.mu.Unlock()
 

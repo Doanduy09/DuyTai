@@ -235,20 +235,25 @@ function decodeRfc2047(str) {
 
 async function parseGoogleDriveFolder(folderUrl, proxyUrl = '') {
   const parsed = new URL(folderUrl);
-  if (!parsed.hostname.includes('drive.google.com') || !parsed.pathname.includes('/folders/')) return [];
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'drive.google.com' || parsed.username || parsed.password || !parsed.pathname.includes('/folders/')) return [];
   if (proxyUrl) {
     throw new Error('Không thể duyệt thư mục Google Drive trực tiếp khi đang bật Proxy (tránh lộ IP gốc)');
   }
+  await assertSafeRemoteUrl(folderUrl);
   try {
     return new Promise((resolve) => {
-      const transport = parsed.protocol === 'https:' ? https : http;
-      const req = transport.get(folderUrl, {
+      const req = https.get(folderUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
         },
         timeout: 10000
       }, res => {
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          res.resume();
+          resolve([]);
+          return;
+        }
         let html = '';
         res.on('data', d => { if (html.length < 2000000) html += d; });
         res.on('end', () => {
